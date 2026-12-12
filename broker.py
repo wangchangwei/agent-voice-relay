@@ -4,27 +4,59 @@ import json, os, re, subprocess, sys, tempfile, time
 ROOT=Path(__file__).resolve().parent
 CLI={"codex":Path("/opt/homebrew/bin/codex"),"claude":Path.home()/".local/bin/claude","hermes":Path.home()/".local/bin/hermes"}
 
-def decode(agent,out,returncode):
-    if returncode: return None
-    events=[]
+def decode(agent, out, returncode):
+    """Return a spoken result only after an unambiguous successful terminal event."""
+    if returncode or agent not in CLI:
+        return None
+    events = []
     for line in out.splitlines():
         try:
-            row=json.loads(line)
-            if isinstance(row,dict): events.append(row)
-        except ValueError: pass
-    sid=""; answer=""
-    if agent=="codex":
-        if not any(e.get("type")=="turn.completed" for e in events) or any(e.get("type") in ("turn.failed","error") for e in events): return None
-        for e in events:
-            if e.get("type")=="thread.started": sid=e.get("thread_id","")
-            i=e.get("item",{})
-            if e.get("type")=="item.completed" and i.get("type")=="agent_message": answer=i.get("text","")
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            events.append(row)
+
+    sid = answer = ""
+    if agent == "codex":
+        completed = False
+        for event in events:
+            kind = event.get("type")
+            if kind in ("turn.failed", "error"):
+                return None
+            if completed and kind in ("thread.started", "turn.started", "item.completed", "turn.completed"):
+                return None
+            if kind == "thread.started":
+                sid = event.get("thread_id", "")
+            elif kind == "turn.completed":
+                completed = True
+            elif kind == "item.completed":
+                item = event.get("item")
+                if not isinstance(item, dict):
+                    return None
+                if item.get("type") == "agent_message" and item.get("phase") in (None, "final_answer"):
+                    answer = item.get("text", "")
+        if not completed:
+            return None
     else:
-        for e in events:
-            if e.get("type")=="result" and not e.get("is_error") and not e.get("exit_code") and not e.get("error"):
-                sid=e.get("session_id","")
-                answer=e.get("result" if agent=="claude" else "text","")
-    if isinstance(answer,str) and answer.strip() and isinstance(sid,str): return sid,answer.strip()
+        results = [e for e in events if e.get("type") == "result"]
+        if len(results) != 1:
+            return None
+        event = results[0]
+        if event.get("is_error") or event.get("error"):
+            return None
+        if agent == "claude":
+            if event.get("subtype") not in (None, "success") or event.get("exit_code", 0) != 0:
+                return None
+            answer = event.get("result", "")
+        else:
+            code = event.get("exit_code")
+            if type(code) is not int or code != 0:
+                return None
+            answer = event.get("text", "")
+        sid = event.get("session_id", "")
+    if isinstance(answer, str) and answer.strip() and isinstance(sid, str):
+        return sid, answer.strip()
     return None
 
 def command(agent,session):
