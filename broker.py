@@ -1,6 +1,7 @@
 from pathlib import Path
 import json, os, re, subprocess, sys, tempfile, time
 
+MAX_PROMPT_CHARS = 15000
 ROOT=Path(__file__).resolve().parent
 CLI={"codex":Path("/opt/homebrew/bin/codex"),"claude":Path.home()/".local/bin/claude","hermes":Path.home()/".local/bin/hermes"}
 
@@ -99,8 +100,12 @@ def main():
     jobs=ROOT/"jobs"
     jobs.mkdir(mode=0o700,exist_ok=True)
     path=jobs/(ident+".json")
-    prompt=sys.stdin.read(15000)
+    prompt=sys.stdin.read(MAX_PROMPT_CHARS + 1)
     current={"id":ident,"agent":agent,"session":session,"state":"running","time":time.time(),"answer":"","error":""}
+    if len(prompt) > MAX_PROMPT_CHARS:
+        current.update(state="failed",error="这次请求过长，未交给 Agent。请分成几段再说。")
+        atomic(path,current)
+        return
     atomic(path,current)
     try:
         os.umask(0o077)

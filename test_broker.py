@@ -50,7 +50,7 @@ class TerminalContract(unittest.TestCase):
   self.assertIsNone(decode("unknown",lines({"type":"result","text":"结果","exit_code":0}),0))
 
 class ResumeContract(unittest.TestCase):
- def run_job(self, session, returned_session):
+ def run_job(self, session, returned_session, prompt="合成追问", *, expect_dispatch=True):
   from io import StringIO
   from pathlib import Path
   from tempfile import TemporaryDirectory
@@ -64,12 +64,17 @@ class ResumeContract(unittest.TestCase):
    events.insert(0,{"type":"thread.started","thread_id":returned_session})
   with TemporaryDirectory() as temp, patch.object(broker,"ROOT",Path(temp)), \
        patch.object(broker.sys,"argv",["broker.py",ident,"codex",session]), \
-       patch.object(broker.sys,"stdin",StringIO("合成追问")), \
+       patch.object(broker.sys,"stdin",StringIO(prompt)), \
+       patch.dict(broker.os.environ,{},clear=True), \
        patch.object(broker.os,"umask"), \
        patch.object(broker.subprocess,"run",return_value=SimpleNamespace(stdout=lines(*events),stderr="",returncode=0)) as run:
    broker.main()
-   self.assertIn("resume",run.call_args.args[0])
-   self.assertIn(session,run.call_args.args[0])
+   if expect_dispatch:
+    self.assertIn("resume",run.call_args.args[0])
+    self.assertIn(session,run.call_args.args[0])
+    self.assertEqual(run.call_args.kwargs["input"],prompt)
+   else:
+    self.assertFalse(run.called,"oversize input must not start the Agent")
    return json.loads((Path(temp)/"jobs"/(ident+".json")).read_text())
 
  def test_different_session_is_not_announced_or_adopted(self):
@@ -84,3 +89,14 @@ class ResumeContract(unittest.TestCase):
  def test_missing_optional_session_id_keeps_original(self):
   record=self.run_job("requested-1",None)
   self.assertEqual((record["state"],record["session"],record["answer"]),("done","requested-1","结论"))
+
+ def test_at_input_limit_passes_entire_text(self):
+  prompt="测"*14996+"仅限只读"
+  record=self.run_job("requested-1","requested-1",prompt)
+  self.assertEqual(record["state"],"done")
+
+ def test_over_input_limit_rejects_instead_of_cutting_off_instructions(self):
+  prompt="测"*15000+"仅限只读"
+  record=self.run_job("requested-1","requested-1",prompt,expect_dispatch=False)
+  self.assertEqual((record["state"],record["session"],record["answer"]),("failed","requested-1",""))
+  self.assertIn("过长",record["error"])
