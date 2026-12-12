@@ -3,6 +3,7 @@ import json, os, re, signal, subprocess, sys, tempfile, time
 
 MAX_PROMPT_CHARS = 15000
 AGENT_TIMEOUT_SECONDS = 290
+SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,180}")
 ROOT=Path(__file__).resolve().parent
 CLI={"codex":Path("/opt/homebrew/bin/codex"),"claude":Path.home()/".local/bin/claude","hermes":Path.home()/".local/bin/hermes"}
 
@@ -14,6 +15,9 @@ def json_events(out):
             continue
         if isinstance(row, dict):
             yield row
+
+def valid_session_id(value):
+    return isinstance(value, str) and SESSION_ID.fullmatch(value) is not None
 
 def decode(agent, out, returncode):
     """Return a spoken result only after an unambiguous successful terminal event."""
@@ -31,7 +35,10 @@ def decode(agent, out, returncode):
             if completed and kind in ("thread.started", "turn.started", "item.completed", "turn.completed"):
                 return None
             if kind == "thread.started":
-                sid = event.get("thread_id", "")
+                candidate = event.get("thread_id")
+                if not valid_session_id(candidate) or (sid and candidate != sid):
+                    return None
+                sid = candidate
             elif kind == "turn.completed":
                 completed = True
             elif kind == "item.completed":
@@ -59,12 +66,12 @@ def decode(agent, out, returncode):
                 return None
             answer = event.get("text", "")
         sid = event.get("session_id", "")
-    if isinstance(answer, str) and answer.strip() and isinstance(sid, str):
+    if isinstance(answer, str) and answer.strip() and (sid == "" or valid_session_id(sid)):
         return sid, answer.strip()
     return None
 
 def command(agent,session):
-    if session and not re.fullmatch(r"[A-Za-z0-9_-]{1,180}",session): raise ValueError("bad session")
+    if session and not valid_session_id(session): raise ValueError("bad session")
     p=str(CLI[agent])
     if agent=="codex":
         cmd=[p,"-a","never","-c",'sandbox_mode="read-only"',"exec"]

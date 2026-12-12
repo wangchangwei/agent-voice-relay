@@ -130,3 +130,28 @@ class FailureDiagnostic(unittest.TestCase):
  def test_structured_http_code_is_used_as_a_diagnostic(self):
   from broker import friendly_failure
   self.assertIn("用量",friendly_failure(lines({"type":"error","code":429}),""))
+
+class SessionIdentity(unittest.TestCase):
+ def test_conflicting_thread_ids_are_not_spoken_even_if_last_matches(self):
+  stdout=lines({"type":"thread.started","thread_id":"other"},
+               {"type":"thread.started","thread_id":"original"},
+               {"type":"item.completed","item":{"type":"agent_message","text":"最后一段"}},
+               {"type":"turn.completed"})
+  self.assertIsNone(decode("codex",stdout,0))
+
+ def test_repeated_identical_thread_id_is_not_a_conflict(self):
+  start={"type":"thread.started","thread_id":"original-1"}
+  stdout=lines(start,start,{"type":"item.completed","item":{"type":"agent_message","text":"结论"}},
+               {"type":"turn.completed"})
+  self.assertEqual(decode("codex",stdout,0),("original-1","结论"))
+
+ def test_invalid_returned_id_would_not_be_accepted_for_next_turn(self):
+  for agent,event in (
+   ("codex",{"type":"thread.started","thread_id":"not a session"}),
+   ("claude",{"type":"result","result":"结论","session_id":"bad/path"}),
+   ("hermes",{"type":"result","text":"结论","session_id":"x"*181,"exit_code":0}),
+  ):
+   with self.subTest(agent=agent):
+    tail=({"type":"item.completed","item":{"type":"agent_message","text":"结论"}},
+          {"type":"turn.completed"}) if agent=="codex" else ()
+    self.assertIsNone(decode(agent,lines(event,*tail),0))
