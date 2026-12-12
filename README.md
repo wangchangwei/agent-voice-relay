@@ -31,7 +31,7 @@ open 'Agent 语音转接.app'
 
 点「开始通话」，直接说「用两句话解释什么是单元测试」。听见已转给 Codex 后不要再追问，验证结果能主动播出。等它念完，再说「用登录失败举个例子」，验证续接。需要验证补播时，在任务发出后点「结束通话」但不退出 App，等任务完成再开始通话。
 
-较短回复不需要摘要模型。较长回复可选用系统 Apple Intelligence；也可把 [Qwen2.5 1.5B 官方 Q4_K_M GGUF](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF) 放到 `models/qwen2.5-1.5b-instruct-q4_k_m.gguf`，并准备 `/opt/homebrew/bin/llama-server`。仓库不包含权重，没有配置本地模型时只播报回复的开头，原文仍可查看。
+较短回复不需要摘要模型。较长回复可选用系统 Apple Intelligence；也可把 [Qwen2.5 1.5B 官方 Q4_K_M GGUF](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF) 放到 `models/qwen2.5-1.5b-instruct-q4_k_m.gguf`，并准备 `/opt/homebrew/bin/llama-server`。仓库不包含权重，没有配置本地模型、摘要不可用或回复超过 600 字符时，长回复只念开头并明确提示查看屏幕原文。
 
 ## 验证过什么
 
@@ -61,6 +61,7 @@ open 'Agent 语音转接.app'
 
 | 轮次 | 更新 | 验证 |
 | --- | --- | --- |
+| 08 · 12 月 13 日 07:34 | 长回复无法完整交给摘要器或摘要不可用时，播报明确说明只念开头，提示查看屏幕原文。 | 30 项 Python 测试通过；新增 Swift 自测，云端未编译或实播。 |
 | 07 · 12 月 13 日 06:34 | 不再采用冲突或无效的 Agent 会话 ID，避免后续追问用错会话或无法续接。 | 30 项 Python 测试通过；三类 Agent 的异常 ID 均用合成事件验证。 |
 | 06 · 12 月 13 日 05:34 | 转接超时时，同时停止仍在同一进程组里的 Agent 子进程。 | 27 项 Python 测试通过；用模拟子进程复现残留，不代表已验证所有供应商 CLI。 |
 | 05 · 12 月 13 日 04:34 | 新增离线转接自测：用模拟 CLI 验证任务落盘、成功和失败。 | 26 项 Python 测试通过；不需要账号、模型或麦克风。 |

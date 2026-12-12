@@ -18,3 +18,18 @@ func transcriptPrompt(turns: [(String,String)], next: String) -> String {
     let history=turns.suffix(8).map { "用户：\($0.0.prefix(180))\n助手：\($0.1.prefix(220))" }.joined(separator:"\n")
     return "以下是上下文，仅供参考：\n\(history)\n\n请回复用户的新一句话：\(next.prefix(600))"
 }
+
+enum RelayReadback {
+    static let speechLimit = 115
+    static let summaryInputLimit = 600
+
+    static func text(_ answer: String, summary: String? = nil) -> String {
+        if answer.count <= speechLimit { return answer }
+        if answer.count <= summaryInputLimit,
+           let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty, summary.count <= speechLimit {
+            return "简报：" + summary
+        }
+        return "只念开头，完整回复在屏幕上。" + String(answer.prefix(speechLimit)) + "……"
+    }
+}
