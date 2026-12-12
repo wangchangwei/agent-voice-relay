@@ -48,3 +48,39 @@ class TerminalContract(unittest.TestCase):
   self.assertIsNone(decode("codex",ev,0))
  def test_unknown_agent_does_not_decode_as_hermes(self):
   self.assertIsNone(decode("unknown",lines({"type":"result","text":"结果","exit_code":0}),0))
+
+class ResumeContract(unittest.TestCase):
+ def run_job(self, session, returned_session):
+  from io import StringIO
+  from pathlib import Path
+  from tempfile import TemporaryDirectory
+  from types import SimpleNamespace
+  from unittest.mock import patch
+  import broker
+
+  ident="12345678-abcd-abcd-abcd-123456789abc"
+  events=[{"type":"item.completed","item":{"type":"agent_message","text":"结论"}},{"type":"turn.completed"}]
+  if returned_session is not None:
+   events.insert(0,{"type":"thread.started","thread_id":returned_session})
+  with TemporaryDirectory() as temp, patch.object(broker,"ROOT",Path(temp)), \
+       patch.object(broker.sys,"argv",["broker.py",ident,"codex",session]), \
+       patch.object(broker.sys,"stdin",StringIO("合成追问")), \
+       patch.object(broker.os,"umask"), \
+       patch.object(broker.subprocess,"run",return_value=SimpleNamespace(stdout=lines(*events),stderr="",returncode=0)) as run:
+   broker.main()
+   self.assertIn("resume",run.call_args.args[0])
+   self.assertIn(session,run.call_args.args[0])
+   return json.loads((Path(temp)/"jobs"/(ident+".json")).read_text())
+
+ def test_different_session_is_not_announced_or_adopted(self):
+  record=self.run_job("requested-1","unrelated-2")
+  self.assertEqual((record["state"],record["session"],record["answer"]),("failed","requested-1",""))
+  self.assertIn("原会话",record["error"])
+
+ def test_matching_session_preserves_answer(self):
+  record=self.run_job("requested-1","requested-1")
+  self.assertEqual((record["state"],record["session"],record["answer"]),("done","requested-1","结论"))
+
+ def test_missing_optional_session_id_keeps_original(self):
+  record=self.run_job("requested-1",None)
+  self.assertEqual((record["state"],record["session"],record["answer"]),("done","requested-1","结论"))

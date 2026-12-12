@@ -108,7 +108,9 @@ def main():
         env["PATH"]="/opt/homebrew/bin:"+str(Path.home()/".local/bin")+":/usr/bin:/bin:/usr/sbin:/sbin"
         result=subprocess.run(command(agent,session),input=prompt,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf-8",errors="replace",cwd=ROOT/"workspace",env=env,timeout=290)
         final=decode(agent,result.stdout,result.returncode)
-        if final:
+        if final and session and final[0] and final[0] != session:
+            current.update(state="failed",error="Agent 返回的会话不是原会话，未采用这次结果。")
+        elif final:
             current.update(state="done",session=final[0] or session,answer=final[1][:150000])
         else:
             current.update(state="failed",error=friendly_failure(result.stdout+result.stderr))
