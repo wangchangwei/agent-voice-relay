@@ -15,6 +15,7 @@ import sys
 import broker
 
 broker.ROOT = Path(sys.argv.pop(1))
+broker.AGENT_TIMEOUT_SECONDS = float(sys.argv.pop(1))
 broker.CLI["codex"] = broker.ROOT / "fake-codex"
 broker.main()
 """
@@ -28,12 +29,12 @@ class BrokerProcess(unittest.TestCase):
         (self.root / "workspace").mkdir()
         self.job = self.root / "jobs" / (JOB_ID + ".json")
 
-    def start_broker(self, fixture):
+    def start_broker(self, fixture, timeout=290):
         cli = self.root / "fake-codex"
         cli.write_text("#!/bin/sh\nset -eu\n" + fixture, encoding="utf-8")
         cli.chmod(0o700)
         return subprocess.Popen(
-            [sys.executable, "-c", DRIVER, str(self.root), JOB_ID, "codex", "fixture-session"],
+            [sys.executable, "-c", DRIVER, str(self.root), str(timeout), JOB_ID, "codex", "fixture-session"],
             cwd=Path(__file__).resolve().parent,
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         )
@@ -92,3 +93,25 @@ exit 3
         self.assertEqual((failed["state"], failed["session"], failed["answer"]),
                          ("failed", "fixture-session", ""))
         self.assertIn("用量", failed["error"])
+
+    def test_timeout_stops_children_before_recording_failure(self):
+        fixture = """
+cat >/dev/null
+(sleep 1; touch descendant-survived) &
+touch started
+wait
+"""
+        with self.start_broker(fixture, timeout=0.35) as child:
+            try:
+                child.communicate("合成问题".encode("utf-8"), timeout=10)
+                self.assertEqual(child.returncode, 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+        self.assertTrue((self.root / "workspace" / "started").exists())
+        failed = self.record()
+        self.assertEqual((failed["state"], failed["answer"]), ("failed", ""))
+        self.assertIn("超过等待时间", failed["error"])
+        time.sleep(1.1)
+        self.assertFalse((self.root / "workspace" / "descendant-survived").exists())

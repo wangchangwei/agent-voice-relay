@@ -1,7 +1,8 @@
 from pathlib import Path
-import json, os, re, subprocess, sys, tempfile, time
+import json, os, re, signal, subprocess, sys, tempfile, time
 
 MAX_PROMPT_CHARS = 15000
+AGENT_TIMEOUT_SECONDS = 290
 ROOT=Path(__file__).resolve().parent
 CLI={"codex":Path("/opt/homebrew/bin/codex"),"claude":Path.home()/".local/bin/claude","hermes":Path.home()/".local/bin/hermes"}
 
@@ -122,6 +123,23 @@ def friendly_failure(stdout, stderr):
         return "连接或模型服务没有正常返回。"
     return "Agent 没有返回有效的完成事件。"
 
+def run_agent(argv, *, input, cwd, env):
+    """Run each local Agent in its own process group on macOS and Linux."""
+    with subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", cwd=cwd, env=env,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(input=input, timeout=AGENT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
 def main():
     ident,agent,session=sys.argv[1:]
     if not re.fullmatch(r"[a-fA-F0-9-]{36}",ident) or agent not in CLI: raise SystemExit(1)
@@ -139,7 +157,7 @@ def main():
         os.umask(0o077)
         env={k:v for k,v in os.environ.items() if k not in ("HERMES_KANBAN_TASK","HERMES_ACCEPT_HOOKS","HERMES_YOLO","CLAUDE_CODE_ENTRYPOINT")}
         env["PATH"]="/opt/homebrew/bin:"+str(Path.home()/".local/bin")+":/usr/bin:/bin:/usr/sbin:/sbin"
-        result=subprocess.run(command(agent,session),input=prompt,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf-8",errors="replace",cwd=ROOT/"workspace",env=env,timeout=290)
+        result=run_agent(command(agent,session),input=prompt,cwd=ROOT/"workspace",env=env)
         final=decode(agent,result.stdout,result.returncode)
         if final and session and final[0] and final[0] != session:
             current.update(state="failed",error="Agent 返回的会话不是原会话，未采用这次结果。")

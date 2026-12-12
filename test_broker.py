@@ -67,7 +67,7 @@ class ResumeContract(unittest.TestCase):
        patch.object(broker.sys,"stdin",StringIO(prompt)), \
        patch.dict(broker.os.environ,{},clear=True), \
        patch.object(broker.os,"umask"), \
-       patch.object(broker.subprocess,"run",return_value=SimpleNamespace(stdout=lines(*events),stderr="",returncode=0)) as run:
+       patch.object(broker,"run_agent",return_value=SimpleNamespace(stdout=lines(*events),stderr="",returncode=0)) as run:
    broker.main()
    if expect_dispatch:
     self.assertIn("resume",run.call_args.args[0])
