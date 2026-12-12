@@ -100,3 +100,33 @@ class ResumeContract(unittest.TestCase):
   record=self.run_job("requested-1","requested-1",prompt,expect_dispatch=False)
   self.assertEqual((record["state"],record["session"],record["answer"]),("failed","requested-1",""))
   self.assertIn("过长",record["error"])
+
+class FailureDiagnostic(unittest.TestCase):
+ def test_agent_draft_is_not_used_to_diagnose_failure(self):
+  from broker import friendly_failure
+  stdout=lines({"type":"item.completed","item":{"type":"agent_message","text":"登录 login example, status 401"}})
+  self.assertIn("用量",friendly_failure(stdout,"HTTP 429 Too Many Requests"))
+
+ def test_structured_error_is_used_even_with_empty_stderr(self):
+  from broker import friendly_failure
+  stdout=lines({"type":"turn.failed","error":{"message":"authentication failed"}})
+  self.assertIn("权限",friendly_failure(stdout,""))
+
+ def test_ordinary_numbers_and_nonerror_json_are_not_classified(self):
+  from broker import friendly_failure
+  stdout=lines({"type":"thread.started","thread_id":"unused-401"})
+  self.assertEqual(friendly_failure(stdout,"elapsed 4290ms"),"Agent 没有返回有效的完成事件。")
+
+ def test_failed_result_message_can_explain_failure(self):
+  from broker import friendly_failure
+  stdout=lines({"type":"result","subtype":"error_during_execution","result":"connection timed out"})
+  self.assertIn("连接",friendly_failure(stdout,""))
+
+ def test_missing_terminal_with_draft_and_no_diagnostics_is_generic(self):
+  from broker import friendly_failure
+  stdout=lines({"type":"item.completed","item":{"type":"agent_message","text":"Check the API key"}})
+  self.assertEqual(friendly_failure(stdout,""),"Agent 没有返回有效的完成事件。")
+
+ def test_structured_http_code_is_used_as_a_diagnostic(self):
+  from broker import friendly_failure
+  self.assertIn("用量",friendly_failure(lines({"type":"error","code":429}),""))

@@ -5,18 +5,20 @@ MAX_PROMPT_CHARS = 15000
 ROOT=Path(__file__).resolve().parent
 CLI={"codex":Path("/opt/homebrew/bin/codex"),"claude":Path.home()/".local/bin/claude","hermes":Path.home()/".local/bin/hermes"}
 
-def decode(agent, out, returncode):
-    """Return a spoken result only after an unambiguous successful terminal event."""
-    if returncode or agent not in CLI:
-        return None
-    events = []
+def json_events(out):
     for line in out.splitlines():
         try:
             row = json.loads(line)
         except ValueError:
             continue
         if isinstance(row, dict):
-            events.append(row)
+            yield row
+
+def decode(agent, out, returncode):
+    """Return a spoken result only after an unambiguous successful terminal event."""
+    if returncode or agent not in CLI:
+        return None
+    events = list(json_events(out))
 
     sid = answer = ""
     if agent == "codex":
@@ -86,12 +88,38 @@ def atomic(path,data):
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
-def friendly_failure(out):
-    s=out.lower()
-    if "read no profile default" in s or "invalid_params" in s: return "当前 Hermes 隔离连接无法使用其已配置的模型。"
-    if any(x in s for x in ("not logged in","unauthorized","authentication","api key","api_key","login","401","403","auth token")): return "没有拿到有效的登录或模型权限。"
-    if any(x in s for x in ("quota","rate limit","429","credits","insufficient")): return "服务报告用量、余额或频率限制。"
-    if any(x in s for x in ("connection","network","could not resolve","timed out","timeout")): return "连接或模型服务没有正常返回。"
+def friendly_failure(stdout, stderr):
+    diagnostics = [stderr]
+    for event in json_events(stdout):
+        kind = event.get("type")
+        if kind in ("error", "turn.failed"):
+            fields = ("message", "error", "code")
+        elif kind == "result" and (
+            event.get("is_error") or event.get("error")
+            or str(event.get("subtype", "")).startswith("error")
+            or (type(event.get("exit_code")) is int and event["exit_code"] != 0)
+        ):
+            fields = ("error", "message", "result", "text", "code")
+        else:
+            continue
+        diagnostics.append(json.dumps({key: event[key] for key in fields if key in event}, ensure_ascii=False))
+
+    s = "\n".join(diagnostics).lower()
+    if "read no profile default" in s or "invalid_params" in s:
+        return "当前 Hermes 隔离连接无法使用其已配置的模型。"
+    status = lambda codes: re.search(
+        rf'(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|code)[\s":=]+(?:{codes})\b', s
+    )
+    if status("401|403") or any(x in s for x in (
+        "not logged in", "unauthorized", "authentication", "api key", "api_key", "auth token"
+    )):
+        return "没有拿到有效的登录或模型权限。"
+    if status("429") or any(x in s for x in (
+        "quota", "rate limit", "too many requests", "insufficient credits", "insufficient balance"
+    )):
+        return "服务报告用量、余额或频率限制。"
+    if any(x in s for x in ("connection", "network", "could not resolve", "timed out", "timeout")):
+        return "连接或模型服务没有正常返回。"
     return "Agent 没有返回有效的完成事件。"
 
 def main():
@@ -118,7 +146,7 @@ def main():
         elif final:
             current.update(state="done",session=final[0] or session,answer=final[1][:150000])
         else:
-            current.update(state="failed",error=friendly_failure(result.stdout+result.stderr))
+            current.update(state="failed",error=friendly_failure(result.stdout, result.stderr))
     except subprocess.TimeoutExpired: current.update(state="failed",error="超过等待时间，未收到完成结果。")
     except (OSError,ValueError): current.update(state="failed",error="本机 Agent 无法启动。")
     finally: atomic(path,current)
