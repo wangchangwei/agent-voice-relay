@@ -95,6 +95,37 @@ class CaptureRobustness(unittest.TestCase):
         self.assertEqual(self.rules.relay_next_action(True, True, True, True, True,
                                                       10.0, 10.0, 10.0), WAIT)
 
+    def test_issue_four_louder_stationary_floor_does_not_stall_a_call(self):
+        for nominal in (0.049, 0.060):
+            with self.subTest(nominal=nominal):
+                gate = self.new_gate()
+                last_active = 0.0
+                submissions = 0
+                first_readback = None
+                for frame in range(1, 301):
+                    t = frame / 50
+                    level = nominal + 0.0012 * math.sin(frame * 0.3)
+                    if gate(level): last_active = t
+                    silence = t - last_active
+                    if self.decide(pending=True, text=False, quiet=silence) == READBACK and first_readback is None:
+                        first_readback = t
+                    if submissions == 0 and self.decide(pending=True, text=True, quiet=silence) == SEND:
+                        self.assertGreaterEqual(silence, 3.2)
+                        submissions += 1
+                self.assertIsNotNone(first_readback)
+                self.assertEqual(submissions, 1)
+                self.assertFalse(gate(nominal))
+                self.assertTrue(gate(0.12))
+
+    def test_loud_onset_or_clipping_is_not_immediately_background(self):
+        gate = self.new_gate()
+        for _ in range(75):
+            gate(0.060)
+        for level in (0.13, 0.17, 0.12, 0.15, 0.11):
+            self.assertTrue(gate(level))
+        clipped = self.new_gate()
+        self.assertTrue(all(clipped(0.99) for _ in range(120)))
+
     def test_call_replay_fan_readback_then_thinking_pause_and_one_followup(self):
         decide = self.rules.relay_capture_ready_action
         decide.argtypes = [ctypes.c_int] * 6 + [ctypes.c_double] * 3

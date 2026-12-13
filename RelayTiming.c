@@ -82,14 +82,17 @@ int relay_sound_activity(RelaySoundGate *gate, double level, double frame_second
 {
     if (!(level >= 0.0 && level <= 1.0 && frame_seconds > 0.0 && frame_seconds <= 0.1)) return 0;
 
-    /* Do not treat a changing or loud envelope as a new stationary noise floor. */
+    /* A louder steady envelope can still be background. Observe it
+       longer, but keep extreme input activity out of calibration. */
     const double variation = level > gate->anchor ? level - gate->anchor : gate->anchor - level;
-    if (variation > 0.002 + 0.12 * gate->anchor || level > 0.05) {
+    const double tolerance = 0.002 + (gate->anchor >= 0.045 ? 0.06 : 0.12) * gate->anchor;
+    if (variation > tolerance || level >= 0.25) {
         gate->anchor = level;
         gate->steady = 0.0;
     } else {
-        gate->steady += frame_seconds;
-        if (gate->steady >= 0.45) gate->floor = gate->anchor;
+        const double calibration = gate->anchor >= 0.045 ? 1.20 : 0.45;
+        if (gate->steady < calibration) gate->steady += frame_seconds;
+        if (gate->steady >= calibration) gate->floor = gate->anchor;
     }
 
     const double threshold = 1.55 * gate->floor + 0.004;

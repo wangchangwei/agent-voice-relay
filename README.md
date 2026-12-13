@@ -91,6 +91,7 @@ open '.relay-beta/Agent 语音转接 Beta.app' --args --offline-demo
 
 | 轮次 | 更新 | 验证 |
 | --- | --- | --- |
+| 背景声补丁 · 12 月 13 日 | 修复 [#4](https://github.com/wangchangwei/agent-voice-relay/issues/4)：较响但平稳的合成背景不再堵住派发和播报；对响声和变化仍保守。 | 56 项自动测试通过，Mac 大风扇场景待验。 |
 | 系统体验版 2 · 12 月 13 日 | 通话内估计平稳背景声，播完去掉 160 ms 软件等待，到首帧才恢复派发和待播判定；保留 [#1](https://github.com/wangchangwei/agent-voice-relay/issues/1) 的停顿保护。 | 54 项自动测试通过；Swift 构建、真实声音和首字接话待 Mac 验收。 |
 | 中文完整请求误拦修复 · 12 月 13 日 | 修复 [#1](https://github.com/wangchangwei/agent-voice-relay/issues/1)：「列出失败的」「这份报告是谁写的？」不再被误拦；未完的「帮我把这个项目里的」仍不会派发。 | 44 项自动测试通过；Swift 和实机麦克风待验收。 |
 | 停顿误发修复 · 12 月 13 日 | 把识别分段和发送分开：明显没说完继续等；看似完整也留 3.2 秒缓冲；续说并回同一条，支持说「取消这句」。 | 42 项自动测试及 Mac Swift 自测通过；实机麦克风待人工验证。 |
