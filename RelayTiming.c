@@ -1,4 +1,5 @@
 #include "RelayTiming.h"
+#include <string.h>
 
 int relay_next_action(int active, int has_text, int is_final, int incomplete,
                       int pending, double stable, double quiet, double elapsed)
@@ -15,5 +16,57 @@ int relay_next_action(int active, int has_text, int is_final, int incomplete,
     return 0;
 }
 
+/* Input has already had its surrounding punctuation and spaces removed. */
+int relay_complete_de_turn(const char *spoken)
+{
+    static const char *const wh[] = {
+        "是谁", "是哪天", "是什么时候", "是几点", "是怎么", "是从哪"
+    };
+    static const char *const open_ends[] = {
+        "里的", "内的", "上的", "下的", "中的", "那份的", "这个的", "那个的"
+    };
+    if (!spoken) return 0;
+    const size_t length = strlen(spoken), ending = strlen("的");
+    if (length <= ending || strcmp(spoken + length - ending, "的") != 0) return 0;
+    for (size_t i = 0; i < sizeof open_ends / sizeof *open_ends; ++i) {
+        const size_t count = strlen(open_ends[i]);
+        if (length >= count && strcmp(spoken + length - count, open_ends[i]) == 0) return 0;
+    }
+    /* A selection verb with an explicit outcome supplies a complete object:
+       列出失败的 = 列出失败的那些项. Keep arbitrary 的-fragments on hold. */
+    static const char *const actions[] = {"列出", "只看", "筛出", "找出", "显示", "保留", "重跑"};
+    static const char *const outcomes[] = {
+        "失败的", "未通过的", "没通过的", "通过的", "成功的", "报错的", "已完成的", "没完成的", "未完成的"
+    };
+    const char *selection = spoken;
+    static const char *const polite[] = {"请帮我", "帮我", "请"};
+    for (size_t i = 0; i < sizeof polite / sizeof *polite; ++i) {
+        const size_t size = strlen(polite[i]);
+        if (strncmp(selection, polite[i], size) == 0) {
+            selection += size;
+            break;
+        }
+    }
+    for (size_t i = 0; i < sizeof actions / sizeof *actions; ++i) {
+        const size_t size = strlen(actions[i]);
+        if (strncmp(selection, actions[i], size) != 0) continue;
+        for (size_t j = 0; j < sizeof outcomes / sizeof *outcomes; ++j) {
+            if (strcmp(selection + size, outcomes[j]) == 0) return 1;
+        }
+    }
+    for (size_t i = 0; i < sizeof wh / sizeof *wh; ++i) {
+        const char *hit = strstr(spoken, wh[i]);
+        if (!hit) continue;
+        const char *predicate = hit + strlen(wh[i]);
+        const size_t count = (size_t)(spoken + length - ending - predicate);
+        if (count > 0 && count <= 24 &&
+            !strstr(predicate, "，") && !strstr(predicate, "。") &&
+            !strstr(predicate, ",") && !strstr(predicate, "？")) return 1;
+    }
+    return 0;
+}
+
+
 int relay_reopen_delay_ms(void) { return 160; }
 int relay_readback_budget_ms(void) { return 1200; }
+

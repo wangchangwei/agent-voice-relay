@@ -62,6 +62,31 @@ class CallTiming(unittest.TestCase):
         self.assertEqual([self.decide(**state) for state in timeline],
                          [WAIT, WAIT, WAIT, WAIT, SEND, WAIT])
 
+    def test_mandarin_question_can_end_in_de_without_releasing_open_object(self):
+        complete = self.rules.relay_complete_de_turn
+        complete.argtypes = [ctypes.c_char_p]
+        complete.restype = ctypes.c_int
+        for phrasing in ("这份报告是谁写的", "这个测试是哪天跑的", "任务是什么时候启动的"):
+            self.assertTrue(complete(phrasing.encode()), phrasing)
+            self.assertEqual(self.first_action(text=True, incomplete=False), (SEND, 3.2))
+        for phrasing in ("帮我找这个项目里的", "这是别人写的", "帮我找是谁写的那份报告里的"):
+            self.assertFalse(complete(phrasing.encode()), phrasing)
+        self.assertEqual(self.decide(text=True, incomplete=True, pending=True, stable=3, quiet=3), WAIT)
+
+    def test_issue_one_completed_selection_sends_once_but_open_phrase_waits(self):
+        classify = self.rules.relay_complete_de_turn
+        classify.argtypes = [ctypes.c_char_p]
+        classify.restype = ctypes.c_int
+        for phrase in ("列出失败的", "只看未通过的", "把已完成的列出来"):
+            # A trailing 的 requires evidence that it is the completed object.
+            held = phrase.endswith("的") and not classify(phrase.encode())
+            self.assertEqual(self.decide(text=True, incomplete=held, quiet=3, stable=3), WAIT)
+            self.assertEqual(self.decide(text=True, incomplete=held, quiet=3.25, stable=3.25), SEND, phrase)
+            self.assertEqual(self.decide(active=False, text=True, quiet=5, stable=5), WAIT)
+        for phrase in ("帮我把这个项目里的", "帮我把失败的", "列出失败的项目里的", "列出失败的，帮我把这个项目里的"):
+            self.assertFalse(classify(phrase.encode()), phrase)
+            self.assertEqual(self.decide(text=True, incomplete=True, quiet=8, stable=8), WAIT)
+
     def test_recent_audio_or_new_text_prevents_cutoff_even_on_long_turn(self):
         self.assertEqual(self.decide(text=True, stable=8, quiet=0.1, elapsed=46), WAIT)
         self.assertEqual(self.decide(text=True, stable=0.1, quiet=8, elapsed=46), WAIT)

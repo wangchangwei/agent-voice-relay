@@ -44,6 +44,7 @@ enum CallLanguage {
         let fillers = ["嗯", "呃", "那个", "就是", "我想", "帮我", "你帮我", "请帮我", "帮我把",
                        "让codex", "让claude", "让hermes", "接着刚才", "继续刚才", "补充刚才", "追问一下"]
         let compact = spoken.lowercased().components(separatedBy:.whitespacesAndNewlines).joined()
+        if compact.withCString({ relay_complete_de_turn($0) }) != 0 { return false }
         return fillers.contains(compact) || connectors.contains { spoken.hasSuffix($0) }
     }
 

@@ -468,6 +468,12 @@ struct VoiceWindow: App {
             precondition(pauseDraft.text == "帮我把这个项目里的，测试说明整理一下。")
             precondition(!CallLanguage.incomplete(pauseDraft.text))
             precondition(CallLanguage.incomplete("先查测试，然后。"))
+            precondition(!CallLanguage.incomplete("这份报告是谁写的？"))
+            precondition(!CallLanguage.incomplete("这个测试是哪天跑的？"))
+            precondition(!CallLanguage.incomplete("列出失败的。"))
+            precondition(!CallLanguage.incomplete("只看未通过的。"))
+            precondition(CallLanguage.incomplete("帮我把失败的……"))
+            precondition(CallLanguage.incomplete("帮我找这个项目里的……"))
             precondition(!CallLanguage.incomplete("先查测试。"))
             precondition(relay_next_action(1, 0, 0, 0, 1, 0.8, 0.8, 3) == 2)
             let longReply = String(repeating:"示例", count:75) + "但是实时麦克风没有验证。"
