@@ -11,11 +11,8 @@ struct JobRecord: Decodable {
 }
 
 enum DeliveryRules {
-    static func canSpeak(callActive: Bool, partial: String, quietSeconds: Double) -> Bool {
-        callActive && partial.isEmpty && quietSeconds >= 0.9
-    }
     static func next(_ jobs: [JobRecord], heard: Set<String>) -> JobRecord? {
-        jobs.first { $0.state != "running" && !heard.contains($0.id) }
+        jobs.first { ($0.state == "done" || $0.state == "failed") && !heard.contains($0.id) }
     }
 }
 @MainActor final class RelayJobs {
@@ -63,17 +60,17 @@ enum DeliveryRules {
         }.sorted {$0.time < $1.time}
     }
     func latest(_ agent:String)->JobRecord? { records().last {$0.agent==agent} }
-    func pendingReport()->JobRecord? {
+    func pendingReport(in jobs: [JobRecord])->JobRecord? {
         let seen=Set(defaults.stringArray(forKey:key("SpokenJobs")) ?? [])
-        return DeliveryRules.next(records(), heard:seen)
+        return DeliveryRules.next(jobs, heard:seen)
     }
     func markSpoken(_ id:String) {
         var seen=defaults.stringArray(forKey:key("SpokenJobs")) ?? []
         if !seen.contains(id) { seen.append(id); defaults.set(seen,forKey:key("SpokenJobs")) }
     }
-    func launch(_ agent:String, _ speech:String, fresh:Bool) throws {
+    func launch(_ agent:String, _ speech:String, fresh:Bool, resuming session: String? = nil) throws {
         if latest(agent)?.state=="running" { throw NSError(domain:"Relay",code:1) }
-        let prev=fresh ? "" : (records().last {$0.agent==agent && !$0.session.isEmpty}?.session ?? "")
+        let prev=fresh ? "" : (session ?? records().last {$0.agent==agent && !$0.session.isEmpty}?.session ?? "")
         let id=UUID().uuidString
         let p=Process()
         let input=Pipe()

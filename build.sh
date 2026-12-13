@@ -44,7 +44,8 @@ PY
 fi
 export PYTHONDONTWRITEBYTECODE=1
 "$python" -m unittest -q
-xcrun swiftc -target arm64-apple-macosx26.0 Logic.swift Voice.swift LocalChat.swift RelayJobs.swift -o "$bundle/Contents/MacOS/LocalVoice"
+xcrun clang -target arm64-apple-macosx26.0 -c RelayTiming.c -o "$stage/RelayTiming.o"
+xcrun swiftc -import-objc-header RelayTiming.h -target arm64-apple-macosx26.0 Logic.swift Voice.swift LocalChat.swift RelayJobs.swift "$stage/RelayTiming.o" -o "$bundle/Contents/MacOS/LocalVoice"
 codesign --sign - --force "$bundle"
 codesign --verify --strict "$bundle"
 "$bundle/Contents/MacOS/LocalVoice" --test-relay

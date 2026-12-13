@@ -33,3 +33,18 @@ enum RelayReadback {
         return "只念开头，完整回复在屏幕上。" + String(answer.prefix(speechLimit)) + "……"
     }
 }
+
+enum CallLanguage {
+    static func incomplete(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let last = trimmed.last, "。！？!?".contains(last) { return false }
+        let spoken = trimmed.trimmingCharacters(in: .punctuationCharacters)
+        return ["然后", "还有", "因为", "比如", "以及", "但是", "如果", "就是说", "那个"]
+            .contains { spoken.hasSuffix($0) }
+    }
+
+    static func followUp(_ text: String) -> Bool {
+        let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return ["接着刚才", "继续刚才", "补充刚才", "追问一下"].contains { spoken.hasPrefix($0) }
+    }
+}
