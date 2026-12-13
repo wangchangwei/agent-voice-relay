@@ -21,9 +21,13 @@ enum DeliveryRules {
 @MainActor final class RelayJobs {
     private let dir=Bundle.main.bundleURL.deletingLastPathComponent()
     private let defaults=UserDefaults.standard
-    private var ids: [String] { get { defaults.stringArray(forKey:"KnownJobs") ?? [] } set { defaults.set(newValue,forKey:"KnownJobs") } }
+    static let demoRequested = CommandLine.arguments.contains("--offline-demo")
+    static let demoAllowed = Bundle.main.bundleIdentifier?.hasSuffix(".beta") == true
+    let offlineDemo = RelayJobs.demoRequested && RelayJobs.demoAllowed
+    private func key(_ name: String) -> String { offlineDemo ? "OfflineDemo." + name : name }
+    private var ids: [String] { get { defaults.stringArray(forKey:key("KnownJobs")) ?? [] } set { defaults.set(newValue,forKey:key("KnownJobs")) } }
     private var workers=[String:Process]()
-    var focus: String? { get { defaults.string(forKey:"FocusAgent") } set { defaults.set(newValue,forKey:"FocusAgent") } }
+    var focus: String? { get { defaults.string(forKey:key("FocusAgent")) } set { defaults.set(newValue,forKey:key("FocusAgent")) } }
     private var felt=[String:(agent:String, time:Double)]()
     static let names=["codex":"Codex","claude":"Claude","hermes":"Hermes"]
     static func display(_ agent:String)->String { names[agent] ?? agent }
@@ -44,7 +48,8 @@ enum DeliveryRules {
     func records() -> [JobRecord] {
         let now=Date().timeIntervalSince1970
         return ids.compactMap { id in
-            let file=dir.appendingPathComponent("jobs/\(id).json")
+            let folder=offlineDemo ? "jobs-demo" : "jobs"
+            let file=dir.appendingPathComponent("\(folder)/\(id).json")
             if let data=try? Data(contentsOf:file), let rec=try? JSONDecoder().decode(JobRecord.self,from:data) {
                 if rec.state == "running" && now-rec.time>310 {
                     return JobRecord(id:id,agent:rec.agent,session:rec.session,state:"failed",time:rec.time,answer:"",error:"等待超时，未收到完成事件。")
@@ -59,12 +64,12 @@ enum DeliveryRules {
     }
     func latest(_ agent:String)->JobRecord? { records().last {$0.agent==agent} }
     func pendingReport()->JobRecord? {
-        let seen=Set(defaults.stringArray(forKey:"SpokenJobs") ?? [])
+        let seen=Set(defaults.stringArray(forKey:key("SpokenJobs")) ?? [])
         return DeliveryRules.next(records(), heard:seen)
     }
     func markSpoken(_ id:String) {
-        var seen=defaults.stringArray(forKey:"SpokenJobs") ?? []
-        if !seen.contains(id) { seen.append(id); defaults.set(seen,forKey:"SpokenJobs") }
+        var seen=defaults.stringArray(forKey:key("SpokenJobs")) ?? []
+        if !seen.contains(id) { seen.append(id); defaults.set(seen,forKey:key("SpokenJobs")) }
     }
     func launch(_ agent:String, _ speech:String, fresh:Bool) throws {
         if latest(agent)?.state=="running" { throw NSError(domain:"Relay",code:1) }
@@ -73,7 +78,8 @@ enum DeliveryRules {
         let p=Process()
         let input=Pipe()
         p.executableURL=URL(fileURLWithPath:"/opt/homebrew/bin/python3")
-        p.arguments=[dir.appendingPathComponent("broker.py").path,id,agent,prev]
+        let brokerPath=dir.appendingPathComponent("broker.py").path
+        p.arguments = [brokerPath] + (offlineDemo ? ["--offline-demo"] : []) + [id,agent,prev]
         p.standardInput=input
         p.standardOutput=FileHandle.nullDevice
         p.standardError=FileHandle.nullDevice

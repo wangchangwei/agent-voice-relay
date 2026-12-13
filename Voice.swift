@@ -45,7 +45,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     }
 
     func refreshModel() {
-        modelStatus = "Codex / Claude / Hermes · 本地小模型只缩短播报"
+        modelStatus = relay.offlineDemo ? "离线演示 · 不调用真实 Agent" : "Codex / Claude / Hermes · 本地小模型只缩短播报"
     }
 
     func start() {
@@ -228,7 +228,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
         do {
             try relay.launch(agent,input,fresh:input.contains("新任务") || input.contains("新会话"))
-            speak("已转给 \(name)。收到结果后我会播报。")
+            speak(relay.offlineDemo ? "离线演示已开始，稍后会播报测试结果。" : "已转给 \(name)。收到结果后我会播报。")
         } catch { speak("没有成功交给 \(name)。") }
     }
 
@@ -334,6 +334,10 @@ struct VoiceWindow: App {
 
 @main enum LocalVoiceMain {
     @MainActor static func main() {
+        if RelayJobs.demoRequested && !RelayJobs.demoAllowed {
+            print("Offline demo requires the beta bundle.")
+            return
+        }
         if CommandLine.arguments.contains("--test-relay") {
             precondition(RelayJobs.named("让 Codex 查一下") == "codex")
             precondition(RelayJobs.named("让 Claude 看一下") == "claude")

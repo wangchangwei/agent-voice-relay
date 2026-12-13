@@ -3,6 +3,7 @@ import json, os, re, signal, subprocess, sys, tempfile, time
 
 MAX_PROMPT_CHARS = 15000
 AGENT_TIMEOUT_SECONDS = 290
+DEMO_DELAY_SECONDS = 12
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,180}")
 ROOT=Path(__file__).resolve().parent
 CLI={"codex":Path("/opt/homebrew/bin/codex"),"claude":Path.home()/".local/bin/claude","hermes":Path.home()/".local/bin/hermes"}
@@ -148,9 +149,19 @@ def run_agent(argv, *, input, cwd, env):
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 def main():
-    ident,agent,session=sys.argv[1:]
+    args = sys.argv[1:]
+    demo = args[:1] == ["--offline-demo"]
+    if demo:
+        if ROOT.name != ".relay-beta":
+            raise SystemExit("Offline demo is only available in the beta runtime.")
+        args = args[1:]
+    if len(args) != 3:
+        raise SystemExit(1)
+    ident,agent,session=args
+    if demo:
+        session = ""
     if not re.fullmatch(r"[a-fA-F0-9-]{36}",ident) or agent not in CLI: raise SystemExit(1)
-    jobs=ROOT/"jobs"
+    jobs=ROOT/("jobs-demo" if demo else "jobs")
     jobs.mkdir(mode=0o700,exist_ok=True)
     path=jobs/(ident+".json")
     prompt=sys.stdin.read(MAX_PROMPT_CHARS + 1)
@@ -160,6 +171,11 @@ def main():
         atomic(path,current)
         return
     atomic(path,current)
+    if demo:
+        time.sleep(DEMO_DELAY_SECONDS)
+        current.update(state="done", answer="离线演示完成。这是一条固定测试回复，没有调用真实 Agent。")
+        atomic(path,current)
+        return
     try:
         os.umask(0o077)
         env={k:v for k,v in os.environ.items() if k not in ("HERMES_KANBAN_TASK","HERMES_ACCEPT_HOOKS","HERMES_YOLO","CLAUDE_CODE_ENTRYPOINT")}
