@@ -27,7 +27,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private var lastSound = 0.0
     private var lastRead: JobRecord?
     private var readCandidate: JobRecord?
-    private var asrFinal = false
+    private var draft = CallDraft()
     private var cachedJobs: [JobRecord] = []
     private var nextJobPoll = 0.0
     private var reporting: String?
@@ -61,6 +61,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     func start() {
         guard !active else { return }
         active = true
+        draft = CallDraft()
         heard = ""
         answer = ""
         refreshModel()
@@ -88,6 +89,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         token = UUID()
         speechToken = UUID()
         closeInput()
+        draft = CallDraft()
         processing?.cancel()
         readbackDeadline?.cancel()
         chat.stop()
@@ -124,7 +126,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
     }
 
-    private func beginListening() {
+    private func beginListening(continuingDraft: Bool = false) {
         guard active else { return }
         guard let recognizer, recognizer.supportsOnDeviceRecognition else {
             stop("当前 Mac 不支持本机普通话识别，未改用云端。")
@@ -136,13 +138,15 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
         token = UUID()
         let id = token
-        heard = ""
-        phase = "在听，请说话"
-        asrFinal = false
+        if !continuingDraft {
+            draft = CallDraft()
+            heard = ""
+            phase = "在听，请说话"
+            changed = uptime
+            lastSound = changed
+        }
         nextJobPoll = 0
-        changed = uptime
-        lastSound = changed
-        turnStart = changed
+        turnStart = uptime
         let next = SFSpeechAudioBufferRecognitionRequest()
         next.requiresOnDeviceRecognition = true
         next.shouldReportPartialResults = true
@@ -200,9 +204,14 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         let running = Set(cachedJobs.filter { $0.state == "running" }.map { RelayJobs.display($0.agent) }).sorted()
         let line = pending != nil ? "有结果待播，等你说完" : (running.isEmpty ? "" : running.joined(separator: "、") + " 正在后台处理")
         if line != backgroundStatus { backgroundStatus = line }
+        let incomplete = !heard.isEmpty && CallLanguage.incomplete(heard)
+        let listeningPhase = heard.isEmpty ? "在听，请说话"
+            : incomplete && now - max(changed, lastSound) >= 5 ? "这句还没发，请继续说，或说「取消这句」"
+            : "在听，等你说完"
+        if phase != listeningPhase { phase = listeningPhase }
         let decision = relay_next_action(
-            active ? 1 : 0, heard.isEmpty ? 0 : 1, asrFinal ? 1 : 0,
-            CallLanguage.incomplete(heard) ? 1 : 0, pending == nil ? 0 : 1,
+            active ? 1 : 0, heard.isEmpty ? 0 : 1, 0,
+            incomplete ? 1 : 0, pending == nil ? 0 : 1,
             now - changed, now - lastSound, now - turnStart
         )
         switch decision {
@@ -218,18 +227,36 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
 
     private func received(_ text: String?, _ final: Bool, _ error: String?, _ id: UUID) {
         guard active, token == id else { return }
-        if let text, !text.isEmpty, text != heard {
-            heard = text
-            changed = uptime
-        }
-        if final { asrFinal = true }
-        if let error {
-            if !heard.isEmpty { asrFinal = true }
-            else if uptime - turnStart > 5 {
-                token = UUID()
+        if let text, !text.isEmpty {
+            let control = CallLanguage.control(text)
+            if final && ["结束通话", "挂断通话", "停止聊天"].contains(control) {
+                stop()
+                return
+            }
+            if final && ["取消这句", "这句不发"].contains(control) {
                 closeInput()
-                scheduleListening()
-            } else { stop("语音识别未能稳定启动：\(error)") }
+                beginListening()
+                return
+            }
+            draft.update(text)
+            if heard != draft.text {
+                heard = draft.text
+                changed = uptime
+            }
+        }
+        // ASR can finalize a fragment before the user resumes. Keep it and
+        // start a fresh recognition segment instead of submitting that draft.
+        if (final || error != nil) && !draft.segment.isEmpty {
+            draft.nextSegment()
+            closeInput()
+            beginListening(continuingDraft: true)
+        } else if let error {
+            if uptime - turnStart > 5 {
+                closeInput()
+                beginListening(continuingDraft: !heard.isEmpty)
+            } else {
+                stop("语音识别中断。本句没发，请重新开始通话。\(error)")
+            }
         }
     }
 
@@ -238,6 +265,10 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         let input = heard
         token = UUID()
         closeInput()
+        if ["取消这句", "这句不发"].contains(CallLanguage.control(draft.segment)) {
+            beginListening()
+            return
+        }
         if route(input) == .stop {
             stop()
             return
@@ -424,7 +455,20 @@ struct VoiceWindow: App {
             precondition(!CallLanguage.incomplete("这个条件已经满足。"))
             precondition(CallLanguage.followUp("接着刚才解释第二点"))
             precondition(!CallLanguage.followUp("这是一个普通新问题"))
-            precondition(relay_next_action(1, 1, 0, 0, 0, 0.8, 0.8, 3) == 1)
+            precondition(relay_next_action(1, 1, 1, 0, 0, 3.0, 3.0, 3) == 0)
+            precondition(relay_next_action(1, 1, 0, 0, 0, 3.2, 3.2, 4) == 1)
+            precondition(relay_next_action(1, 1, 1, 1, 0, 180, 180, 180) == 0)
+            var pauseDraft = CallDraft()
+            pauseDraft.update("帮我把这个项目里的。")
+            precondition(CallLanguage.incomplete(pauseDraft.text))
+            pauseDraft.nextSegment()
+            precondition(CallLanguage.incomplete(pauseDraft.text))
+            pauseDraft.update("测试")
+            pauseDraft.update("测试说明整理一下。")
+            precondition(pauseDraft.text == "帮我把这个项目里的，测试说明整理一下。")
+            precondition(!CallLanguage.incomplete(pauseDraft.text))
+            precondition(CallLanguage.incomplete("先查测试，然后。"))
+            precondition(!CallLanguage.incomplete("先查测试。"))
             precondition(relay_next_action(1, 0, 0, 0, 1, 0.8, 0.8, 3) == 2)
             let longReply = String(repeating:"示例", count:75) + "但是实时麦克风没有验证。"
             precondition(RelayReadback.text("简短结论。") == "简短结论。")

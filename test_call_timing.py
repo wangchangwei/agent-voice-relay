@@ -36,23 +36,41 @@ class CallTiming(unittest.TestCase):
                 return action, round(age, 2)
         self.fail("fixture never progressed")
 
-    def test_common_clear_sentence_turns_earlier(self):
-        action, at = self.first_action(text=True)
-        self.assertEqual((action, at), (SEND, 0.8))
-        self.assertLess(at, 1.6, "baseline waited 1.6 seconds after the transcript settled")
+    def test_thinking_pause_does_not_dispatch_even_with_asr_final(self):
+        for final in (False, True):
+            for t in (0.45, 0.8, 1.55, 2.0, 3.0):
+                with self.subTest(final=final, seconds=t):
+                    self.assertEqual(self.decide(text=True, final=final, pending=True,
+                                                 stable=t, quiet=t), WAIT)
+            self.assertEqual(self.first_action(text=True, final=final), (SEND, 3.2))
 
-    def test_recent_audio_prevents_cutoff_even_at_old_turn_limit(self):
-        self.assertEqual(self.decide(text=True, stable=3, quiet=0.1, elapsed=46), WAIT)
-        self.assertEqual(self.decide(text=True, stable=3, quiet=0.8, elapsed=46), SEND)
+    def test_open_fragment_never_dispatches_from_timeout(self):
+        for quiet in (1.55, 3.2, 9, 45, 180):
+            self.assertEqual(self.decide(text=True, final=True, incomplete=True,
+                                         pending=True, stable=quiet, quiet=quiet,
+                                         elapsed=quiet), WAIT)
 
-    def test_incomplete_fragment_gets_extra_time_even_if_asr_says_final(self):
-        self.assertEqual(self.decide(text=True, final=True, incomplete=True, stable=1, quiet=1), WAIT)
-        self.assertEqual(self.first_action(text=True, final=True, incomplete=True), (SEND, 1.55))
+    def test_resume_resets_quiet_window_before_single_send(self):
+        timeline = [
+            dict(text=True, final=True, stable=2.7, quiet=2.7),
+            dict(text=True, stable=2.8, quiet=0.02),
+            dict(text=True, stable=0.1, quiet=0.1),
+            dict(text=True, final=True, stable=3.1, quiet=3.1),
+            dict(text=True, final=True, stable=3.2, quiet=3.2),
+            dict(active=False, text=True, final=True, stable=5, quiet=5),
+        ]
+        self.assertEqual([self.decide(**state) for state in timeline],
+                         [WAIT, WAIT, WAIT, WAIT, SEND, WAIT])
+
+    def test_recent_audio_or_new_text_prevents_cutoff_even_on_long_turn(self):
+        self.assertEqual(self.decide(text=True, stable=8, quiet=0.1, elapsed=46), WAIT)
+        self.assertEqual(self.decide(text=True, stable=0.1, quiet=8, elapsed=46), WAIT)
+        self.assertEqual(self.decide(text=True, stable=3.2, quiet=3.2, elapsed=46), SEND)
 
     def test_pending_reply_does_not_compete_with_user(self):
         self.assertEqual(self.decide(pending=True, quiet=0.2), WAIT)
         self.assertEqual(self.decide(text=True, pending=True, stable=0.2, quiet=0.6), WAIT)
-        self.assertEqual(self.decide(text=True, pending=True, stable=0.8, quiet=0.8), SEND)
+        self.assertEqual(self.decide(text=True, pending=True, stable=3.2, quiet=3.2), SEND)
         self.assertEqual(self.first_action(pending=True), (READBACK, 0.55))
 
     def test_hangup_is_silent_and_idle_can_refresh(self):
@@ -60,7 +78,6 @@ class CallTiming(unittest.TestCase):
         self.assertEqual(self.decide(pending=True, quiet=0.6, elapsed=26), READBACK)
         self.assertEqual(self.decide(quiet=3, elapsed=26), REFRESH)
 
-    def test_final_turn_and_playback_budgets(self):
-        self.assertEqual(self.first_action(text=True, final=True), (SEND, 0.45))
+    def test_playback_budgets_unchanged(self):
         self.assertEqual(self.rules.relay_reopen_delay_ms(), 160)
         self.assertEqual(self.rules.relay_readback_budget_ms(), 1200)

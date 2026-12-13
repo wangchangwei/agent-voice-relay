@@ -36,15 +36,42 @@ enum RelayReadback {
 
 enum CallLanguage {
     static func incomplete(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let last = trimmed.last, "。！？!?".contains(last) { return false }
-        let spoken = trimmed.trimmingCharacters(in: .punctuationCharacters)
-        return ["然后", "还有", "因为", "比如", "以及", "但是", "如果", "就是说", "那个"]
-            .contains { spoken.hasSuffix($0) }
+        let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        if spoken.isEmpty { return true }
+        // ASR may insert terminal punctuation during an ordinary thinking pause.
+        let connectors = ["然后", "还有", "因为", "比如", "以及", "但是", "如果", "就是说", "这个", "那个",
+                          "接下来", "要不", "顺便", "另外", "的话", "里面的", "里的", "的", "改成", "等一下", "等我想想"]
+        let fillers = ["嗯", "呃", "那个", "就是", "我想", "帮我", "你帮我", "请帮我", "帮我把",
+                       "让codex", "让claude", "让hermes", "接着刚才", "继续刚才", "补充刚才", "追问一下"]
+        let compact = spoken.lowercased().components(separatedBy:.whitespacesAndNewlines).joined()
+        return fillers.contains(compact) || connectors.contains { spoken.hasSuffix($0) }
+    }
+
+    static func control(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
     }
 
     static func followUp(_ text: String) -> Bool {
         let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         return ["接着刚才", "继续刚才", "补充刚才", "追问一下"].contains { spoken.hasPrefix($0) }
+    }
+}
+
+
+// A recognizer result replaces the current segment; only a new recognizer
+// starts a new segment. Neither event commits anything to an Agent.
+struct CallDraft {
+    private var prefix = ""
+    private(set) var segment = ""
+    var text: String {
+        if prefix.isEmpty { return segment }
+        if segment.isEmpty { return prefix }
+        let left = prefix.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return left.isEmpty ? segment : left + "，" + segment
+    }
+    mutating func update(_ snapshot: String) { segment = snapshot }
+    mutating func nextSegment() {
+        prefix = text
+        segment = ""
     }
 }
