@@ -25,6 +25,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         didSet { UserDefaults.standard.set(localSummaryEnabled,forKey:"RelayLocalSummary") }
     }
     private var lastSound = 0.0
+    private var lastFrameAt: Double?
+    private var soundGate = RelaySoundGate(floor: 0, anchor: 0, steady: 0)
     private var lastRead: JobRecord?
     private var readCandidate: JobRecord?
     private var draft = CallDraft()
@@ -61,6 +63,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     func start() {
         guard !active else { return }
         active = true
+        soundGate = RelaySoundGate(floor: 0, anchor: 0, steady: 0)
         draft = CallDraft()
         heard = ""
         answer = ""
@@ -103,6 +106,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     }
 
     private func closeInput() {
+        lastFrameAt = nil
         timer?.invalidate()
         timer = nil
         if engine.isRunning { engine.stop() }
@@ -116,11 +120,12 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         recognition = nil
     }
 
-    private func scheduleListening() {
+    private func scheduleListening(playbackEnded: Bool = false) {
         restart?.cancel()
         let id = token
         restart = Task {
-            try? await Task.sleep(for:.milliseconds(Int64(relay_reopen_delay_ms())))
+            let delay = relay_capture_delay_ms(playbackEnded ? 1 : 0)
+            if delay > 0 { try? await Task.sleep(for:.milliseconds(Int64(delay))) }
             guard active, token == id, !Task.isCancelled else { return }
             beginListening()
         }
@@ -138,13 +143,14 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
         token = UUID()
         let id = token
+        lastFrameAt = nil
         if !continuingDraft {
             draft = CallDraft()
             heard = ""
-            phase = "在听，请说话"
             changed = uptime
             lastSound = changed
         }
+        phase = "正在恢复收音"
         nextJobPoll = 0
         turnStart = uptime
         let next = SFSpeechAudioBufferRecognitionRequest()
@@ -162,12 +168,20 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             next.append(buffer)
             if let samples=buffer.floatChannelData?[0] {
                 let n=Int(buffer.frameLength)
+                guard n > 0 else { return }
                 var peak: Float=0
                 for i in stride(from:0,to:n,by:24) { peak=max(peak,abs(samples[i])) }
-                if peak > 0.012 {
-                    Task { @MainActor [weak self] in
-                        guard let self, self.token == id else { return }
-                        self.lastSound=self.uptime
+                let level = min(1, Double(peak))
+                let seconds = min(0.1, Double(n) / format.sampleRate)
+                let sampledAt = ProcessInfo.processInfo.systemUptime
+                // Gate state is owned by MainActor and retained across input
+                // restarts in this call; old tap callbacks cannot affect it.
+                Task { @MainActor [weak self] in
+                    guard let self, self.active, self.token == id else { return }
+                    if self.lastFrameAt == nil { self.lastSound = max(self.lastSound, sampledAt) }
+                    self.lastFrameAt = max(self.lastFrameAt ?? sampledAt, sampledAt)
+                    if relay_sound_activity(&self.soundGate, level, seconds) != 0 {
+                        self.lastSound = max(self.lastSound, sampledAt)
                     }
                 }
             }
@@ -204,13 +218,18 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         let running = Set(cachedJobs.filter { $0.state == "running" }.map { RelayJobs.display($0.agent) }).sorted()
         let line = pending != nil ? "有结果待播，等你说完" : (running.isEmpty ? "" : running.joined(separator: "、") + " 正在后台处理")
         if line != backgroundStatus { backgroundStatus = line }
+        let captureIsLive = lastFrameAt.map { now - $0 <= 0.4 } ?? false
+        if !captureIsLive, now - (lastFrameAt ?? turnStart) >= 3 {
+            stop("麦克风暂未送来声音。本句没发，请重新开始通话。")
+            return
+        }
         let incomplete = !heard.isEmpty && CallLanguage.incomplete(heard)
-        let listeningPhase = heard.isEmpty ? "在听，请说话"
+        let listeningPhase = !captureIsLive ? "正在恢复收音" : heard.isEmpty ? "在听，请说话"
             : incomplete && now - max(changed, lastSound) >= 5 ? "这句还没发，请继续说，或说「取消这句」"
             : "在听，等你说完"
         if phase != listeningPhase { phase = listeningPhase }
-        let decision = relay_next_action(
-            active ? 1 : 0, heard.isEmpty ? 0 : 1, 0,
+        let decision = relay_capture_ready_action(
+            active ? 1 : 0, captureIsLive ? 1 : 0, heard.isEmpty ? 0 : 1, 0,
             incomplete ? 1 : 0, pending == nil ? 0 : 1,
             now - changed, now - lastSound, now - turnStart
         )
@@ -382,7 +401,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
         readCandidate = nil
         reporting=nil
-        scheduleListening()
+        scheduleListening(playbackEnded: spoken)
     }
 }
 

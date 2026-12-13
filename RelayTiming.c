@@ -67,6 +67,31 @@ int relay_complete_de_turn(const char *spoken)
 }
 
 
-int relay_reopen_delay_ms(void) { return 160; }
+int relay_capture_ready_action(int active, int has_frames, int has_text, int is_final,
+                               int incomplete, int pending, double stable, double quiet, double elapsed)
+{
+    if (!has_frames) return 0;
+    return relay_next_action(active, has_text, is_final, incomplete, pending, stable, quiet, elapsed);
+}
+
+int relay_capture_delay_ms(int playback_ended) { return playback_ended ? 0 : 160; }
+int relay_reopen_delay_ms(void) { return relay_capture_delay_ms(0); }
 int relay_readback_budget_ms(void) { return 1200; }
 
+int relay_sound_activity(RelaySoundGate *gate, double level, double frame_seconds)
+{
+    if (!(level >= 0.0 && level <= 1.0 && frame_seconds > 0.0 && frame_seconds <= 0.1)) return 0;
+
+    /* Do not treat a changing or loud envelope as a new stationary noise floor. */
+    const double variation = level > gate->anchor ? level - gate->anchor : gate->anchor - level;
+    if (variation > 0.002 + 0.12 * gate->anchor || level > 0.05) {
+        gate->anchor = level;
+        gate->steady = 0.0;
+    } else {
+        gate->steady += frame_seconds;
+        if (gate->steady >= 0.45) gate->floor = gate->anchor;
+    }
+
+    const double threshold = 1.55 * gate->floor + 0.004;
+    return level > (threshold > 0.006 ? threshold : 0.006);
+}
