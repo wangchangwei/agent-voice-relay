@@ -34,6 +34,47 @@ enum RelayReadback {
     }
 }
 
+@MainActor enum RelayAnnounce {
+    /// Explicit failure text: never reduce a failed job to the bare word 失败.
+    static func failure(_ job: JobRecord) -> String {
+        let name = RelayJobs.display(job.agent)
+        let reason = job.error.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(name) 这次没有完成。" + (reason.isEmpty ? "没有收到具体原因，请查看屏幕上的任务记录。" : reason)
+    }
+
+    /// Only report an approval request.  The app has no path that answers one.
+    static func approval(_ job: JobRecord) -> String {
+        let name = RelayJobs.display(job.agent)
+        let reason = (job.approvalReason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let what: String
+        switch job.approvalKind {
+        case "command":
+            let command = (job.approvalCommand ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            what = command.isEmpty ? "想运行一条命令" : "想运行命令：\(String(command.prefix(120)))"
+        case "fileChange": what = "想修改文件"
+        case "permissions": what = "想申请额外权限"
+        default: what = reason.isEmpty ? "需要你确认一件事" : String(reason.prefix(120))
+        }
+        return "\(name) 在等你批准，它\(what)。我没有替你批准，也没有执行任何命令。"
+    }
+
+}
+
+enum StandbyRules {
+    /// Standby is for a launch without a call.  An explicit hangup stays silent
+    /// until the next call (the existing backfill rule).
+    static func shouldAnnounce(active: Bool, held: Bool, pending: Bool, speaking: Bool) -> Bool {
+        !active && !held && pending && !speaking
+    }
+
+    static func summary(active: Bool, held: Bool, running: Int, pending: Bool) -> String {
+        if active { return "通话中" }
+        if held { return pending ? "已挂断 · 结果等重新通话后补播" : "已挂断 · 不后台播报" }
+        if running > 0 { return "值守中 · \(running) 个任务在跑" }
+        return pending ? "值守中 · 有结果待播" : "值守中"
+    }
+}
+
 enum CallLanguage {
     static func incomplete(_ text: String) -> Bool {
         let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
