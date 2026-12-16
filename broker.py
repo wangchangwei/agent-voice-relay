@@ -157,11 +157,64 @@ APPROVAL_METHODS = {
     "item/permissions/requestApproval": "permissions",
 }
 
+# Methods whose response is a simple accept/decline decision.  A permissions
+# request needs a granted-permission profile, so voice approval never fakes one.
+VOICE_APPROVAL_METHODS = {
+    "item/commandExecution/requestApproval": "command",
+    "execCommandApproval": "command",
+    "item/fileChange/requestApproval": "fileChange",
+    "applyPatchApproval": "fileChange",
+}
+
 FINAL_PHASES = (None, "final_answer")
+APPROVALS_DIR = "approvals"
+JOB_ID_PATTERN = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 
 class AppServerUnavailable(Exception):
     """The app-server could not be started or initialized."""
+
+
+def approval_folder(root, job_id):
+    """The private per-job folder the app and broker exchange a decision in."""
+    if not JOB_ID_PATTERN.fullmatch(str(job_id)):
+        raise ValueError("bad job id")
+    return Path(root) / str(job_id)
+
+
+def ensure_private_dir(path):
+    Path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def read_approval_decision(root, job_id, approval_id):
+    """Return (decision, path) for a matching decision, else (None, None).
+
+    A decision for another request id is left in place, not applied: the
+    broker may still be holding the previous request while the app answers
+    the next one, and that decision must survive until its own wait arrives.
+    """
+    try:
+        path = approval_folder(root, job_id) / "decision.json"
+    except ValueError:
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict) or str(data.get("approvalID")) != str(approval_id):
+        return None, None
+    decision = data.get("decision")
+    if decision not in ("accept", "decline"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None, None
+    return decision, path
 
 
 def _params(message):
@@ -206,6 +259,7 @@ class Turn:
         self.terminal = None  # "done" / "failed"
         self.approvals = []
         self.seen_approvals = set()
+        self.pending = None  # the approval request the turn is waiting on
 
     def request_initialize(self, request_id=1):
         return {
@@ -257,8 +311,28 @@ class Turn:
             reason = "需要写入 " + params["grantRoot"]
         return kind, command.strip(), reason.strip()
 
+    def approval_response(self, decision):
+        """Build the JSON-RPC response for the current wait, or None.
+
+        Only a request whose response shape is fully known (command and file
+        change approvals) may be answered.  Everything else is left for the
+        window instead of guessing a payload.
+        """
+        if not self.pending or decision not in ("accept", "decline"):
+            return None
+        method = self.pending.get("method")
+        if method not in VOICE_APPROVAL_METHODS:
+            return None
+        if method in ("item/commandExecution/requestApproval",
+                      "item/fileChange/requestApproval"):
+            value = "accept" if decision == "accept" else "decline"
+        else:
+            value = "approved" if decision == "accept" else {"denied": {"rejection": "用户拒绝"}}
+        return {"jsonrpc": "2.0", "id": self.pending.get("id"),
+                "result": {"decision": value}}
+
     def handle(self, message):
-        """Return relay updates for one server message.  Never produces a reply."""
+        """Return relay updates for one server message.  Never replies by itself."""
         updates = []
         method = message.get("method")
         params = _params(message)
@@ -328,6 +402,7 @@ class Turn:
             approval = {"id": message.get("id"), "kind": kind,
                         "command": command, "reason": reason}
             self.approvals.append(approval)
+            self.pending = {"id": message.get("id"), "method": method, "kind": kind}
             updates.append({"state": "waiting", "session": self.thread_id,
                             "approvalID": str(message.get("id")),
                             "approvalKind": kind, "approvalCommand": command,
@@ -335,13 +410,14 @@ class Turn:
             return updates
 
         # Other server requests (for example a tool asking for user input) are
-        # reported but also left unanswered.
+        # reported but left unanswered: their response shape is not known here.
         if "id" in message and "method" in message:
             reason = params.get("reason")
             reason = reason if isinstance(reason, str) else str(method)
             key = (str(message.get("id")), "request", "")
             if key not in self.seen_approvals:
                 self.seen_approvals.add(key)
+                self.pending = {"id": message.get("id"), "method": method, "kind": "request"}
                 updates.append({"state": "waiting", "session": self.thread_id,
                                 "approvalID": str(message.get("id")),
                                 "approvalKind": "request", "approvalCommand": "",
@@ -374,12 +450,14 @@ def _reader(stream, lines):
 
 
 def run_appserver(prompt, *, cli, cwd, session="", sandbox="read-only", approval="never",
-        timeout=290, on_update=None, env=None, popen=None):
+        timeout=290, on_update=None, env=None, popen=None, job_id="", approvals=None):
     """Host one Codex turn and return {"state", "session", "answer", "error"}.
 
     Raises AppServerUnavailable when the transport cannot be initialized; the
     caller may then fall back to its stable runner.  Turn-level failures are
-    returned as state="failed" with the server's message.
+    returned as state="failed" with the server's message.  When `approvals`
+    points at the private decision folder, an explicit accept/decline written
+    by the app for the current request id is the only thing ever answered.
     """
     turn = Turn()
     try:
@@ -395,6 +473,8 @@ def run_appserver(prompt, *, cli, cwd, session="", sandbox="read-only", approval
     turn_requested = False
     last_error = ""
     waiting = False
+    answered = set()
+    approvals_ready = False
 
     def send(payload):
         try:
@@ -423,8 +503,33 @@ def run_appserver(prompt, *, cli, cwd, session="", sandbox="read-only", approval
                     return finish("failed",
                                   error="等待批准超过等待时间；没有自动批准，也没有执行命令。")
                 return finish("failed", error="超过等待时间，未收到完成结果。")
+            # The app and the broker are separate processes.  A decision is
+            # only honoured when it names the request id currently being
+            # waited on, and the request id is answered at most once.
+            if approvals and job_id and turn.pending is not None:
+                if not approvals_ready:
+                    try:
+                        ensure_private_dir(approvals)
+                        ensure_private_dir(approval_folder(approvals, job_id))
+                    except (OSError, ValueError):
+                        pass
+                    approvals_ready = True
+                decision, decision_path = read_approval_decision(
+                    approvals, job_id, turn.pending.get("id"))
+                if decision:
+                    key = str(turn.pending.get("id"))
+                    payload = None if key in answered else turn.approval_response(decision)
+                    if payload is not None:
+                        send(payload)
+                        answered.add(key)
+                        waiting = False
+                    try:
+                        decision_path.unlink()
+                    except OSError:
+                        pass
             try:
-                line = lines.get(timeout=min(remaining, 1.0))
+                poll = 0.2 if approvals and job_id and turn.pending is not None else 1.0
+                line = lines.get(timeout=min(remaining, poll))
             except queue.Empty:
                 if process.poll() is not None and not lines.qsize():
                     if not initialized:
@@ -538,13 +643,14 @@ def apply_update(current, path):
         atomic(path, current)
     return apply
 
-def dispatch_codex(prompt, session, env, cwd, emit):
+def dispatch_codex(prompt, session, env, cwd, emit, job_id=""):
     """Host a Codex turn through app-server when asked, else use exec --json."""
     if CODEX_EVENTS == "app-server":
         try:
             outcome = run_appserver(
                 prompt, cli=CLI["codex"], cwd=str(cwd), session=session,
                 timeout=AGENT_TIMEOUT_SECONDS, on_update=emit, env=env,
+                job_id=job_id, approvals=ROOT / APPROVALS_DIR if job_id else None,
             )
         except AppServerUnavailable:
             # The transport could not initialize; keep the stable exec path so
@@ -598,7 +704,7 @@ def main():
         env={k:v for k,v in os.environ.items() if k not in ("HERMES_KANBAN_TASK","HERMES_ACCEPT_HOOKS","HERMES_YOLO","CLAUDE_CODE_ENTRYPOINT")}
         env["PATH"]="/opt/homebrew/bin:"+str(Path.home()/".local/bin")+":/usr/bin:/bin:/usr/sbin:/sbin"
         if agent == "codex":
-            outcome=dispatch_codex(prompt,session,env,ROOT/"workspace",apply_update(current,path))
+            outcome=dispatch_codex(prompt,session,env,ROOT/"workspace",apply_update(current,path),ident)
             current.update(state=outcome["state"],session=outcome["session"],
                            answer=outcome["answer"],
                            error=outcome["error"] if outcome["state"]=="done"
