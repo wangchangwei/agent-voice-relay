@@ -146,16 +146,34 @@ enum VoiceApproval {
 enum StandbyRules {
     /// Standby is for a launch without a call.  An explicit hangup stays silent
     /// until the next call (the existing backfill rule).
-    static func shouldAnnounce(active: Bool, held: Bool, pending: Bool, speaking: Bool) -> Bool {
-        !active && !held && pending && !speaking
+    static func canStop(active: Bool, speaking: Bool) -> Bool {
+        !active && speaking
     }
 
-    static func summary(active: Bool, held: Bool, running: Int, pending: Bool) -> String {
+    static func shouldMarkSpoken(spoken: Bool, userStopped: Bool) -> Bool {
+        spoken && !userStopped
+    }
+
+    static func shouldAnnounce(active: Bool, held: Bool, pending: Bool, speaking: Bool,
+                               userStopped: Bool = false) -> Bool {
+        !active && !held && !userStopped && pending && !speaking
+    }
+
+    static func summary(active: Bool, held: Bool, running: Int, pending: Bool,
+                        userStopped: Bool = false) -> String {
         if active { return "通话中" }
         if held { return pending ? "已挂断 · 结果等重新通话后补播" : "已挂断 · 不后台播报" }
+        if userStopped { return "已停止播报，重新开始通话后会补播一次" }
         if running > 0 { return "值守中 · \(running) 个任务在跑" }
         return pending ? "值守中 · 有结果待播" : "值守中"
     }
+}
+
+struct StandbyStopLatch {
+    private(set) var isStopped = false
+
+    mutating func markStopped() { isStopped = true }
+    mutating func beginCall() { isStopped = false }
 }
 
 enum CallLanguage {
