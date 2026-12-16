@@ -32,6 +32,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private var readCandidate: JobRecord?
     private var draft = CallDraft()
     private var cachedJobs: [JobRecord] = []
+    private var answeredApprovals = Set<String>()
     private var nextJobPoll = 0.0
     private var reporting: String?
     private let engine = AVAudioEngine()
@@ -347,6 +348,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             stop()
             return
         }
+        if handleApprovalInput(input) { return }
         let explicit = RelayJobs.named(input)
         let fresh = input.hasPrefix("新任务") || input.hasPrefix("新会话")
         let follow = !fresh && explicit == nil && CallLanguage.followUp(input)
@@ -377,6 +379,50 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         } catch { speak("没有成功交给 \(name)。") }
     }
 
+    /// Bare approval phrases never become new tasks.  A mixed sentence returns
+    /// false and keeps the ordinary request path.
+    private func handleApprovalInput(_ input: String) -> Bool {
+        let waiting = relay.records().filter {
+            $0.state == "waiting" && !($0.approvalID ?? "").isEmpty
+        }
+        let answerable = waiting.filter { VoiceApproval.answerable($0.approvalKind) }
+        let chosen = answerable.last
+        let key = chosen.map { $0.id + ":" + ($0.approvalID ?? "") }
+        let answered = key.map { answeredApprovals.contains($0) } ?? false
+        guard let reply = VoiceApproval.reply(input, waiting: waiting.count,
+                                              answerable: answerable.count,
+                                              answered: answered) else {
+            return false
+        }
+        switch reply {
+        case .noPending:
+            speak(RelayAnnounce.noPendingApproval)
+        case .windowOnly:
+            speak(RelayAnnounce.approvalWindowOnly)
+        case .alreadyAnswered:
+            speak(RelayAnnounce.approvalAlreadyAnswered)
+        case .multiple:
+            speak(RelayAnnounce.approvalMultiple)
+        case .clarify:
+            speak("这句我没有当成批准。请只说批准，或者不批准。")
+        case .accept, .decline:
+            guard let job = chosen, let approvalID = job.approvalID, let key else {
+                speak(RelayAnnounce.approvalWindowOnly)
+                return true
+            }
+            do {
+                try relay.answerApproval(jobID: job.id, approvalID: approvalID,
+                                         decision: reply == .accept ? "accept" : "decline")
+                answeredApprovals.insert(key)
+                speak(reply == .accept ? RelayAnnounce.approved(job.approvalKind)
+                      : RelayAnnounce.declined)
+            } catch {
+                speak(RelayAnnounce.approvalWriteFailed)
+            }
+        }
+        return true
+    }
+
     private func isStatusPhrase(_ text: String) -> Bool {
         let norm=text.lowercased().components(separatedBy:.whitespacesAndNewlines.union(.punctuationCharacters)).joined()
         let bare=norm.replacingOccurrences(of:"^(请问|问一下|问问)?(codex|claude|hermes|科德克斯|克劳德|赫尔墨斯)?(的)?",with:"",options:.regularExpression)
@@ -391,8 +437,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         readCandidate=job
         let name=RelayJobs.display(job.agent)
         if job.state == "waiting" {
-            fullResult="\(name)：\(RelayAnnounce.approval(job))"
-            speak(RelayAnnounce.approval(job))
+            fullResult="\(name)：\(RelayAnnounce.approval(job, inCall:active))"
+            speak(RelayAnnounce.approval(job, inCall:active))
             return
         }
         if job.state != "done" {
@@ -550,6 +596,44 @@ struct VoiceWindow: App {
             precondition(RelayAnnounce.approval(waiting).contains("没有替你批准"))
             precondition(RelayAnnounce.approval(waiting).contains("没有执行任何命令"))
             precondition(RelayAnnounce.approval(waiting).contains("touch approved.marker"))
+            precondition(RelayAnnounce.approval(waiting).contains("这时不能用嘴批准，请到窗口里处理"))
+            precondition(RelayAnnounce.approval(waiting, inCall:true).contains("说批准"))
+            precondition(RelayAnnounce.approved("command").contains("已批准"))
+            precondition(RelayAnnounce.approved("command").contains("命令已交给"))
+            precondition(RelayAnnounce.approved("fileChange").contains("文件修改"))
+            precondition(RelayAnnounce.declined.contains("已拒绝"))
+            precondition(RelayAnnounce.declined.contains("不会执行"))
+            precondition(RelayAnnounce.noPendingApproval.contains("没有等待中的批准"))
+            precondition(VoiceApproval.decision("批准") == "accept")
+            precondition(VoiceApproval.decision("批准。") == "accept")
+            precondition(VoiceApproval.decision("同意") == "accept")
+            precondition(VoiceApproval.decision("可以") == "accept")
+            precondition(VoiceApproval.decision("不批准") == "decline")
+            precondition(VoiceApproval.decision("拒绝") == "decline")
+            precondition(VoiceApproval.decision("别运行") == "decline")
+            precondition(VoiceApproval.decision("批准？") == nil)
+            precondition(VoiceApproval.decision("批准，然后查日志") == nil)
+            precondition(VoiceApproval.answerable("command"))
+            precondition(VoiceApproval.answerable("fileChange"))
+            precondition(!VoiceApproval.answerable("permissions"))
+            precondition(VoiceApproval.reply("批准", waiting:0, answerable:0,
+                                             answered:false) == VoiceApproval.Reply.noPending)
+            precondition(VoiceApproval.reply("批准", waiting:1, answerable:1,
+                                             answered:false) == VoiceApproval.Reply.accept)
+            precondition(VoiceApproval.reply("不批准", waiting:1, answerable:1,
+                                             answered:false) == VoiceApproval.Reply.decline)
+            precondition(VoiceApproval.reply("批准", waiting:1, answerable:1,
+                                             answered:true) == VoiceApproval.Reply.alreadyAnswered)
+            precondition(VoiceApproval.reply("批准", waiting:1, answerable:0,
+                                             answered:false) == VoiceApproval.Reply.windowOnly)
+            precondition(VoiceApproval.reply("批准", waiting:2, answerable:2,
+                                             answered:false) == VoiceApproval.Reply.multiple)
+            precondition(VoiceApproval.reply("批准吗", waiting:1, answerable:1,
+                                             answered:false) == VoiceApproval.Reply.clarify)
+            precondition(VoiceApproval.reply("批准，然后查日志", waiting:1, answerable:1,
+                                             answered:false) == nil)
+            precondition(VoiceApproval.reply("可以用两句话解释吗", waiting:1, answerable:1,
+                                             answered:false) == nil)
             let denied = JobRecord(id:"x",agent:"codex",session:"",state:"failed",time:4,answer:"",
                                    error:"没有拿到有效的登录或模型权限。")
             precondition(RelayAnnounce.failure(denied).contains("权限"))
@@ -564,6 +648,9 @@ struct VoiceWindow: App {
             precondition(StandbyRules.summary(active:false,held:false,running:2,pending:false).contains("2 个任务"))
             precondition(CallLanguage.incomplete("我想问一下，然后"))
             precondition(!CallLanguage.incomplete("这个条件已经满足。"))
+            precondition(!CallLanguage.incomplete("批准"))
+            precondition(!CallLanguage.incomplete("不批准"))
+            precondition(!CallLanguage.incomplete("别运行"))
             precondition(CallLanguage.followUp("接着刚才解释第二点"))
             precondition(!CallLanguage.followUp("这是一个普通新问题"))
             precondition(relay_next_action(1, 1, 1, 0, 0, 3.0, 3.0, 3) == 0)

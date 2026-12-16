@@ -34,6 +34,60 @@ enum RelayReadback {
     }
 }
 
+enum VoiceApproval {
+    enum Reply: Equatable {
+        case accept, decline, noPending, windowOnly, alreadyAnswered, clarify, multiple
+    }
+
+    static let accept = ["批准", "同意", "可以", "我批准", "我同意", "批准吧", "同意吧", "可以吧"]
+    static let decline = ["不批准", "拒绝", "别运行", "不要运行", "不同意", "我拒绝", "我不同意"]
+
+    static func decision(_ text: String) -> String? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A question is not an explicit decision, even when it contains 批准.
+        if raw.contains("？") || raw.contains("?") || raw.hasSuffix("吗") || raw.hasSuffix("呢") {
+            return nil
+        }
+        let spoken = raw.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            .components(separatedBy: .whitespacesAndNewlines).joined()
+        if accept.contains(spoken) { return "accept" }
+        if decline.contains(spoken) { return "decline" }
+        return nil
+    }
+
+    static func ambiguous(_ text: String) -> Bool {
+        let compact = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .whitespacesAndNewlines).joined()
+        guard compact.count <= 14 else { return false }
+        guard ["吗", "呢", "还是", "要不要", "该不该", "是否", "？", "?"].contains(where: compact.contains) else {
+            return false
+        }
+        var rest = compact
+        for word in ["要不要", "该不该", "是否", "还是", "别运行", "运行", "批准", "同意",
+                     "拒绝", "可以", "吗", "呢", "？", "?"] {
+            rest = rest.replacingOccurrences(of: word, with: "")
+        }
+        rest = rest.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return rest.count <= 3
+    }
+
+    static func answerable(_ kind: String?) -> Bool {
+        kind == "command" || kind == "fileChange"
+    }
+
+    /// Decide what a bare approval phrase means before it reaches an Agent.
+    /// Mixed sentences return nil and stay ordinary requests.
+    static func reply(_ text: String, waiting: Int, answerable: Int, answered: Bool) -> Reply? {
+        if ambiguous(text), waiting > 0 { return .clarify }
+        guard let decision = decision(text) else { return nil }
+        guard waiting > 0 else { return .noPending }
+        guard answerable > 0 else { return .windowOnly }
+        guard answerable == 1 else { return .multiple }
+        guard !answered else { return .alreadyAnswered }
+        return decision == "accept" ? .accept : .decline
+    }
+}
+
 @MainActor enum RelayAnnounce {
     /// Explicit failure text: never reduce a failed job to the bare word 失败.
     static func failure(_ job: JobRecord) -> String {
@@ -42,8 +96,8 @@ enum RelayReadback {
         return "\(name) 这次没有完成。" + (reason.isEmpty ? "没有收到具体原因，请查看屏幕上的任务记录。" : reason)
     }
 
-    /// Only report an approval request.  The app has no path that answers one.
-    static func approval(_ job: JobRecord) -> String {
+    /// In a call the user may answer by voice; standby only explains the window.
+    static func approval(_ job: JobRecord, inCall: Bool = false) -> String {
         let name = RelayJobs.display(job.agent)
         let reason = (job.approvalReason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let what: String
@@ -55,8 +109,19 @@ enum RelayReadback {
         case "permissions": what = "想申请额外权限"
         default: what = reason.isEmpty ? "需要你确认一件事" : String(reason.prefix(120))
         }
-        return "\(name) 在等你批准，它\(what)。我没有替你批准，也没有执行任何命令。"
+        let next = inCall ? "你可以只说批准，或者不批准。" : "这时不能用嘴批准，请到窗口里处理。"
+        return "\(name) 在等你批准，它\(what)。我没有替你批准，也没有执行任何命令。" + next
     }
+
+    static func approved(_ kind: String?) -> String {
+        kind == "fileChange" ? "已批准，文件修改已交给 Codex。" : "已批准，命令已交给 Codex。"
+    }
+    static let declined = "已拒绝，不会执行。"
+    static let noPendingApproval = "现在没有等待中的批准。"
+    static let approvalWindowOnly = "这项批准需要在窗口里处理，不能用嘴回答。"
+    static let approvalAlreadyAnswered = "这次批准已经回答过了，没有重复提交。"
+    static let approvalMultiple = "现在有多个批准请求，请在窗口里分别处理。"
+    static let approvalWriteFailed = "没有把批准交出去，请到窗口里处理。"
 
 }
 

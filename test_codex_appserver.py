@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 import unittest
 
@@ -21,6 +22,8 @@ mode = os.environ["FAKE_MODE"]
 root = Path(os.environ["FAKE_ROOT"])
 approved = root / "approved.marker"
 received = root / "stdin.log"
+decisions = root / "decision.log"
+responses = 0
 
 def send(value):
     sys.stdout.write(json.dumps(value) + "\n")
@@ -29,6 +32,22 @@ def send(value):
 def log(line):
     with received.open("a", encoding="utf-8") as handle:
         handle.write(line)
+
+def complete(answer):
+    send({"method": "item/completed",
+          "params": {"item": {"type": "agentMessage", "text": answer,
+                              "phase": "final_answer"},
+                     "threadId": "fixture-thread", "turnId": "fixture-turn"}})
+    send({"method": "turn/completed",
+          "params": {"turn": {"id": "fixture-turn", "status": "completed",
+                              "items": [{"type": "agentMessage", "text": answer,
+                                         "phase": "final_answer"}]}}})
+    sys.exit(0)
+
+def spoken_answer(decision):
+    if isinstance(decision, str) and decision in ("accept", "approved"):
+        return "命令已执行"
+    return "已拒绝，没有运行命令"
 
 for line in sys.stdin:
     try:
@@ -50,21 +69,15 @@ for line in sys.stdin:
         send({"method": "turn/started",
               "params": {"turn": {"id": "fixture-turn", "status": "inProgress"}}})
         if mode == "done":
-            send({"method": "item/completed",
-                  "params": {"item": {"type": "agentMessage", "text": "合成结论"},
-                             "threadId": "fixture-thread", "turnId": "fixture-turn"}})
-            send({"method": "turn/completed",
-                  "params": {"turn": {"id": "fixture-turn", "status": "completed",
-                                      "items": [{"type": "agentMessage", "text": "合成结论"}]}}})
-            sys.exit(0)
+            complete("合成结论")
         if mode == "approval":
             send({"jsonrpc": "2.0", "id": 99,
                   "method": "item/commandExecution/requestApproval",
                   "params": {"command": "touch approved.marker", "reason": "需要写文件"}})
-            deadline = time.time() + 5
-            while time.time() < deadline:
-                time.sleep(0.05)
-            sys.exit(0)
+        if mode == "permissions":
+            send({"jsonrpc": "2.0", "id": 99,
+                  "method": "item/permissions/requestApproval",
+                  "params": {"reason": "需要额外权限"}})
         if mode == "failed":
             send({"method": "turn/completed",
                   "params": {"turn": {"id": "fixture-turn", "status": "failed",
@@ -72,8 +85,14 @@ for line in sys.stdin:
             sys.exit(0)
     elif message.get("id") == 99:
         # Any JSON-RPC response to the approval request would be recorded here.
-        approved.write_text("approved", encoding="utf-8")
-        send({"jsonrpc": "2.0", "id": 99, "result": {"decision": "accept"}})
+        approved.write_text("answered", encoding="utf-8")
+        decision = message.get("result", {}).get("decision")
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"decision": decision}, ensure_ascii=False) + "\n")
+        responses += 1
+        if responses == 1:
+            time.sleep(float(os.environ.get("FAKE_REPLY_DELAY", "0")))
+            complete(spoken_answer(decision))
 '''
 
 
@@ -109,7 +128,7 @@ class Protocol(unittest.TestCase):
         self.assertIn("权限", failure_text(turn.error))
         self.assertEqual(updates[-1]["state"], "failed")
 
-    def test_approval_is_reported_once_and_never_answered(self):
+    def test_approval_is_reported_once_without_replying_by_itself(self):
         request = {"jsonrpc": "2.0", "id": 99,
                    "method": "item/commandExecution/requestApproval",
                    "params": {"command": "touch approved.marker", "reason": "需要写文件"}}
@@ -123,6 +142,29 @@ class Protocol(unittest.TestCase):
         self.assertEqual(turn.terminal, None)
         self.assertTrue(all("jsonrpc" not in update and "result" not in update
                             for update in updates))
+
+    def test_approval_response_matches_the_documented_json_rpc_shape(self):
+        turn = Turn()
+        turn.pending = {"id": 99, "method": "item/commandExecution/requestApproval",
+                        "kind": "command"}
+        self.assertEqual(turn.approval_response("accept"),
+                         {"jsonrpc": "2.0", "id": 99,
+                          "result": {"decision": "accept"}})
+        self.assertEqual(turn.approval_response("decline"),
+                         {"jsonrpc": "2.0", "id": 99,
+                          "result": {"decision": "decline"}})
+        turn.pending = {"id": 99, "method": "item/fileChange/requestApproval",
+                        "kind": "fileChange"}
+        self.assertEqual(turn.approval_response("accept")["result"]["decision"], "accept")
+        turn.pending = {"id": 99, "method": "execCommandApproval", "kind": "command"}
+        self.assertEqual(turn.approval_response("accept")["result"]["decision"], "approved")
+        self.assertEqual(turn.approval_response("decline")["result"]["decision"],
+                         {"denied": {"rejection": "用户拒绝"}})
+        turn.pending = {"id": 99, "method": "applyPatchApproval", "kind": "fileChange"}
+        self.assertEqual(turn.approval_response("accept")["result"]["decision"], "approved")
+        turn.pending = {"id": 99, "method": "item/permissions/requestApproval",
+                        "kind": "permissions"}
+        self.assertIsNone(turn.approval_response("accept"))
 
     def test_resume_and_new_thread_use_the_documented_methods(self):
         turn = Turn()
@@ -148,6 +190,63 @@ class FixtureProcess(unittest.TestCase):
         cli.chmod(0o700)
         self.env = {**os.environ, "FAKE_ROOT": str(self.root),
                     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+
+    def decisions(self):
+        path = self.root / "decision.log"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+
+    def write_decision(self, decision, approval_id="99"):
+        folder = self.root / "approvals" / JOB_ID
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = folder / "decision.json"
+        temporary = folder / (".decision-" + str(os.getpid()))
+        temporary.write_text(json.dumps({"approvalID": approval_id, "decision": decision}),
+                             encoding="utf-8")
+        os.replace(temporary, path)
+
+    def wait_for(self, predicate, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def run_with_decision(self, decision, *, timeout=8, repeat=False,
+                          approval_id="99", mode="approval"):
+        self.env["FAKE_MODE"] = mode
+        self.env["FAKE_REPLY_DELAY"] = "0.8" if repeat else "0"
+        updates = []
+        outcome = {}
+
+        def run():
+            outcome["value"] = broker.run_appserver(
+                "合成问题", cli=self.root / "fake-codex", cwd=str(self.root / "workspace"),
+                timeout=timeout, env=self.env, on_update=updates.append,
+                job_id=JOB_ID, approvals=self.root / "approvals")
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(self.wait_for(
+            lambda: any(update.get("state") == "waiting" for update in updates)),
+            "the approval request should be visible before a decision")
+        self.write_decision(decision, approval_id)
+        if repeat:
+            self.assertTrue(self.wait_for(lambda: len(self.decisions()) >= 1),
+                            "the first response should arrive before the duplicate")
+            self.write_decision(decision, approval_id)
+        thread.join(timeout + 2)
+        self.assertFalse(thread.is_alive(), "the turn should finish")
+        return outcome["value"], updates
+
+    def response_count(self):
+        log = (self.root / "stdin.log").read_text(encoding="utf-8")
+        return sum(1 for line in log.splitlines()
+                   if json.loads(line).get("id") == 99
+                   and "method" not in json.loads(line))
 
     def test_completed_turn_returns_answer(self):
         self.env["FAKE_MODE"] = "done"
@@ -176,6 +275,48 @@ class FixtureProcess(unittest.TestCase):
         log = (self.root / "stdin.log").read_text(encoding="utf-8")
         self.assertNotIn('"id": 99', log,
                          "no JSON-RPC response to an approval request may be written")
+
+    def test_voice_approval_writes_exactly_one_accept_response(self):
+        outcome, updates = self.run_with_decision("accept")
+        self.assertEqual((outcome["state"], outcome["answer"]), ("done", "命令已执行"))
+        self.assertEqual(self.decisions(), [{"decision": "accept"}])
+        self.assertEqual(self.response_count(), 1)
+        self.assertTrue((self.root / "approved.marker").exists())
+
+    def test_voice_rejection_writes_exactly_one_decline_response(self):
+        outcome, updates = self.run_with_decision("decline")
+        self.assertEqual((outcome["state"], outcome["answer"]),
+                         ("done", "已拒绝，没有运行命令"))
+        self.assertEqual(self.decisions(), [{"decision": "decline"}])
+        self.assertEqual(self.response_count(), 1)
+
+    def test_duplicate_voice_approval_is_not_written_twice(self):
+        outcome, updates = self.run_with_decision("accept", repeat=True)
+        self.assertEqual(outcome["state"], "done")
+        self.assertEqual(self.response_count(), 1,
+                         "a repeated decision for the same request id must not be written again")
+
+    def test_decision_for_another_request_id_is_ignored(self):
+        outcome, updates = self.run_with_decision("accept", approval_id="100", timeout=1.5)
+        self.assertEqual(outcome["state"], "failed")
+        self.assertIn("等待批准", outcome["error"])
+        self.assertEqual(self.response_count(), 0)
+        self.assertEqual(self.decisions(), [])
+
+    def test_decision_for_another_request_is_kept_for_its_own_wait(self):
+        self.write_decision("accept", "100")
+        self.assertEqual(broker.read_approval_decision(self.root / "approvals",
+                                                       JOB_ID, "99"), (None, None))
+        self.assertTrue((self.root / "approvals" / JOB_ID / "decision.json").exists())
+        self.assertEqual(broker.read_approval_decision(self.root / "approvals",
+                                                       JOB_ID, "100")[0], "accept")
+
+    def test_permissions_request_is_never_answered_by_voice(self):
+        outcome, updates = self.run_with_decision("accept", mode="permissions", timeout=1.5)
+        self.assertEqual(outcome["state"], "failed")
+        self.assertIn("等待批准", outcome["error"])
+        self.assertFalse((self.root / "approved.marker").exists())
+        self.assertEqual(self.decisions(), [])
 
     def test_uninitialized_transport_is_reported_unavailable(self):
         # A missing CLI exercises the caller's stable-runner fallback.
@@ -252,4 +393,39 @@ broker.main()
         log = (self.root / "stdin.log").read_text(encoding="utf-8")
         self.assertNotIn('"id": 99', log)
         self.assertFalse((self.root / "approved.marker").exists())
+
+    def test_voice_decision_through_the_job_record_is_written_once(self):
+        with self.start("approval", 10) as child:
+            try:
+                child.stdin.write("合成问题".encode("utf-8"))
+                child.stdin.close()
+                deadline = time.monotonic() + 5
+                record = {}
+                while time.monotonic() < deadline:
+                    if self.job.exists():
+                        record = self.record()
+                        if record.get("state") == "waiting":
+                            break
+                    time.sleep(0.05)
+                self.assertEqual(record.get("state"), "waiting")
+                folder = self.root / "approvals" / JOB_ID
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (folder / "decision.json").write_text(
+                    json.dumps({"approvalID": "99", "decision": "accept"}),
+                    encoding="utf-8")
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    record = self.record()
+                    if record.get("state") in ("done", "failed"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual((record.get("state"), record.get("answer")),
+                                 ("done", "命令已执行"))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        log = (self.root / "stdin.log").read_text(encoding="utf-8")
+        self.assertEqual(sum(1 for line in log.splitlines()
+                             if json.loads(line).get("id") == 99
+                             and "method" not in json.loads(line)), 1)
 

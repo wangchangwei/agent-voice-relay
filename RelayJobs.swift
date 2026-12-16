@@ -147,4 +147,29 @@ enum DeliveryRules {
         try input.fileHandleForWriting.write(contentsOf:Data((brief+speech).utf8))
         try input.fileHandleForWriting.close()
     }
+
+    /// Hand one explicit voice decision to the broker for this exact approval
+    /// request id. The broker is the only process that writes the JSON-RPC
+    /// response; the app never talks to the app-server directly.
+    func answerApproval(jobID: String, approvalID: String, decision: String) throws {
+        guard jobID.range(of:"^[A-Fa-f0-9-]{36}$", options:.regularExpression) != nil,
+              approvalID.range(of:"^[A-Za-z0-9-]{1,64}$", options:.regularExpression) != nil,
+              decision == "accept" || decision == "decline" else {
+            throw NSError(domain:"Relay", code:2)
+        }
+        let fm=FileManager.default
+        let root=dir.appendingPathComponent("approvals", isDirectory:true)
+        try fm.createDirectory(at:root, withIntermediateDirectories:true,
+                               attributes:[.posixPermissions:NSNumber(value:0o700)])
+        try? fm.setAttributes([.posixPermissions:NSNumber(value:0o700)], ofItemAtPath:root.path)
+        let folder=root.appendingPathComponent(jobID, isDirectory:true)
+        try fm.createDirectory(at:folder, withIntermediateDirectories:true,
+                               attributes:[.posixPermissions:NSNumber(value:0o700)])
+        try? fm.setAttributes([.posixPermissions:NSNumber(value:0o700)], ofItemAtPath:folder.path)
+        let data=try JSONSerialization.data(withJSONObject:["approvalID":approvalID,
+                                                            "decision":decision])
+        let path=folder.appendingPathComponent("decision.json")
+        try data.write(to:path, options:.atomic)
+        try? fm.setAttributes([.posixPermissions:NSNumber(value:0o600)], ofItemAtPath:path.path)
+    }
 }
