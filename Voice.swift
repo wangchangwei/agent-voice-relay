@@ -9,6 +9,7 @@ let zh = Locale(identifier:"zh-CN")
 let prompt = "你是本机普通话语音聊天助手。用自然简体中文回答，通常不超过80个汉字，不用 Markdown。你不具备操作电脑的工具，不要声称执行了操作。"
 
 @MainActor final class Conversation: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    static let shared = Conversation()
     @Published var phase = "未开始"
     @Published var heard = ""
     @Published var answer = ""
@@ -45,6 +46,10 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private var token = UUID()
     private var speechToken = UUID()
     private var utterance: AVSpeechUtterance?
+    private var standbyTimer: Timer?
+    private(set) var standbyHeld = false
+    private var standbyRunning = 0
+    private var standbyPending = false
     private var hasTap = false
     private var turnStart = 0.0
     private var changed = 0.0
@@ -54,14 +59,57 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         super.init()
         reader.delegate = self
         refreshModel()
+        startStandby()
     }
 
     func refreshModel() {
         modelStatus = relay.offlineDemo ? "离线演示 · 不调用真实 Agent" : "Codex / Claude / Hermes · 本地小模型只缩短播报"
     }
 
+    var standbySummary: String {
+        StandbyRules.summary(active:active, held:standbyHeld, running:standbyRunning, pending:standbyPending)
+    }
+
+    /// Menu-bar standby is the one deliberate exception to "no call, no sound":
+    /// a launch (or a menu choice) announces finished background work without
+    /// starting a call.  An explicit hangup keeps the old silent-until-reconnect
+    /// rule, which `standbyHeld` records.
+    func startStandby() {
+        guard standbyTimer == nil else { return }
+        standbyTick()
+        standbyTimer = Timer.scheduledTimer(withTimeInterval:1.0, repeats:true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.standbyTick() }
+        }
+    }
+
+    func resumeStandbyAnnouncements() {
+        standbyHeld = false
+        if !active { phase = "后台值守" }
+        standbyTick()
+    }
+
+    private func standbyTick() {
+        guard !active else { return }
+        let jobs = relay.records()
+        standbyRunning = jobs.filter { $0.state == "running" || $0.state == "waiting" }.count
+        standbyPending = relay.pendingReport(in: jobs) != nil
+        guard StandbyRules.shouldAnnounce(active:active, held:standbyHeld,
+                                          pending:standbyPending, speaking:utterance != nil),
+              let pending = relay.pendingReport(in: jobs) else { return }
+        report(pending)
+    }
+
     func start() {
         guard !active else { return }
+        // Reconnecting ends the silence from a previous hangup and takes over
+        // any standby utterance; an unmarked result is backfilled by the call.
+        standbyHeld = false
+        if utterance != nil {
+            reader.stopSpeaking(at:.immediate)
+            utterance = nil
+            reporting = nil
+            readCandidate = nil
+        }
         active = true
         soundGate = RelaySoundGate(floor: 0, anchor: 0, steady: 0)
         draft = CallDraft()
@@ -88,6 +136,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     }
 
     func stop(_ status: String = "通话已结束") {
+        let wasActive = active
         active = false
         token = UUID()
         speechToken = UUID()
@@ -102,6 +151,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         restart?.cancel()
         utterance = nil
         reader.stopSpeaking(at:.immediate)
+        if wasActive { standbyHeld = true }
         phase = status
     }
 
@@ -216,7 +266,12 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
         let pending = relay.pendingReport(in: cachedJobs)
         let running = Set(cachedJobs.filter { $0.state == "running" }.map { RelayJobs.display($0.agent) }).sorted()
-        let line = pending != nil ? "有结果待播，等你说完" : (running.isEmpty ? "" : running.joined(separator: "、") + " 正在后台处理")
+        let waiting = Set(cachedJobs.filter { $0.state == "waiting" }.map { RelayJobs.display($0.agent) }).sorted()
+        let line: String
+        if pending != nil { line = "有结果待播，等你说完" }
+        else if !waiting.isEmpty { line = waiting.joined(separator: "、") + " 在等批准" }
+        else if !running.isEmpty { line = running.joined(separator: "、") + " 正在后台处理" }
+        else { line = "" }
         if line != backgroundStatus { backgroundStatus = line }
         let captureIsLive = lastFrameAt.map { now - $0 <= 0.4 } ?? false
         if !captureIsLive, now - (lastFrameAt ?? turnStart) >= 3 {
@@ -332,19 +387,26 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         token = UUID()
         let id=token
         closeInput()
-        reporting=job.id
+        reporting=DeliveryRules.eventKey(job)
         readCandidate=job
         let name=RelayJobs.display(job.agent)
+        if job.state == "waiting" {
+            fullResult="\(name)：\(RelayAnnounce.approval(job))"
+            speak(RelayAnnounce.approval(job))
+            return
+        }
         if job.state != "done" {
             fullResult="\(name)：\(job.error)"
-            speak("\(name) 这次没有完成。"+job.error)
+            speak(RelayAnnounce.failure(job))
             return
         }
         phase="正在整理 \(name) 的回复"
         fullResult=job.answer
         let prefix = "\(name) 有回复。"
         let fallback = prefix + RelayReadback.text(job.answer)
-        guard localSummaryEnabled, chat.available, !relay.offlineDemo, job.answer.count > RelayReadback.speechLimit,
+        // A standby announcement must not depend on a summarizer starting up.
+        guard active, localSummaryEnabled, chat.available, !relay.offlineDemo,
+              job.answer.count > RelayReadback.speechLimit,
               job.answer.count <= RelayReadback.summaryInputLimit else {
             speak(fallback)
             return
@@ -371,14 +433,17 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
 
     private func speak(_ text: String) {
         let clean = text.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !clean.isEmpty else { scheduleListening(); return }
+        guard !clean.isEmpty else { if active { scheduleListening() }; return }
         answer = clean
-        phase = "正在朗读，暂停收音"
+        phase = active ? "正在朗读，暂停收音" : "正在播报后台结果"
         let item = AVSpeechUtterance(string:clean)
         item.voice = AVSpeechSynthesisVoice(language:"zh-CN")
         item.rate = 0.48
         speechToken = token
         utterance = item
+        if let reporting {
+            relay.logAnnouncement(reporting, state:readCandidate?.state ?? "", phase:"start", text:clean)
+        }
         reader.speak(item)
     }
 
@@ -393,20 +458,24 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     }
 
     private func finished(_ key: ObjectIdentifier, spoken: Bool = true) {
-        guard active, token == speechToken, let utterance, ObjectIdentifier(utterance) == key else { return }
+        guard let utterance, ObjectIdentifier(utterance) == key else { return }
+        guard active ? token == speechToken : reporting != nil else { return }
         self.utterance = nil
         if let reporting, spoken {
             relay.markSpoken(reporting)
-            lastRead = readCandidate
+            if readCandidate?.state == "done" { lastRead = readCandidate }
+            relay.logAnnouncement(reporting, state:readCandidate?.state ?? "", phase:"done", text:answer)
         }
         readCandidate = nil
         reporting=nil
-        scheduleListening(playbackEnded: spoken)
+        if active { scheduleListening(playbackEnded: spoken) }
+        else if !standbyHeld { phase = "后台值守" }
     }
 }
 
 struct VoiceWindow: App {
-    @StateObject private var call = Conversation()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var call = Conversation.shared
     var body: some Scene {
         WindowGroup("Agent 语音转接") {
             VStack(alignment:.leading, spacing:16) {
@@ -439,7 +508,7 @@ struct VoiceWindow: App {
             }
             .padding(24)
             .frame(minWidth:500,minHeight:310)
-            .onDisappear { call.stop() }
+            .onDisappear { if call.active { call.stop() } }
             .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in call.stop() }
         }
     }
@@ -470,6 +539,29 @@ struct VoiceWindow: App {
             precondition(DeliveryRules.next(queue, heard:[])?.id == "d")
             precondition(DeliveryRules.next(queue, heard:["d"])?.id == "f")
             precondition(DeliveryRules.next(queue, heard:["d","f"]) == nil)
+            let waiting = JobRecord(id:"w",agent:"codex",session:"a",state:"waiting",time:3,answer:"",error:"",
+                                    approvalID:"99",approvalKind:"command",
+                                    approvalCommand:"touch approved.marker",
+                                    approvalReason:"需要写文件")
+            precondition(DeliveryRules.eventKey(waiting) == "w:waiting:99")
+            precondition(DeliveryRules.next([waiting], heard:[])?.id == "w")
+            precondition(DeliveryRules.next([waiting], heard:["w:waiting:99"]) == nil)
+            precondition(DeliveryRules.next([waiting], heard:["w"])?.id == "w")
+            precondition(RelayAnnounce.approval(waiting).contains("没有替你批准"))
+            precondition(RelayAnnounce.approval(waiting).contains("没有执行任何命令"))
+            precondition(RelayAnnounce.approval(waiting).contains("touch approved.marker"))
+            let denied = JobRecord(id:"x",agent:"codex",session:"",state:"failed",time:4,answer:"",
+                                   error:"没有拿到有效的登录或模型权限。")
+            precondition(RelayAnnounce.failure(denied).contains("权限"))
+            precondition(!RelayAnnounce.failure(denied).hasSuffix("失败。"))
+            let silent = JobRecord(id:"y",agent:"codex",session:"",state:"failed",time:5,answer:"",error:"")
+            precondition(RelayAnnounce.failure(silent).contains("没有收到具体原因"))
+            precondition(StandbyRules.shouldAnnounce(active:false,held:false,pending:true,speaking:false))
+            precondition(!StandbyRules.shouldAnnounce(active:true,held:false,pending:true,speaking:false))
+            precondition(!StandbyRules.shouldAnnounce(active:false,held:true,pending:true,speaking:false))
+            precondition(!StandbyRules.shouldAnnounce(active:false,held:false,pending:true,speaking:true))
+            precondition(StandbyRules.summary(active:false,held:true,running:0,pending:true).contains("补播"))
+            precondition(StandbyRules.summary(active:false,held:false,running:2,pending:false).contains("2 个任务"))
             precondition(CallLanguage.incomplete("我想问一下，然后"))
             precondition(!CallLanguage.incomplete("这个条件已经满足。"))
             precondition(CallLanguage.followUp("接着刚才解释第二点"))

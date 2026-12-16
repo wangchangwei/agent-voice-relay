@@ -17,5 +17,6 @@ __pycache__/
 jobs/
 workspace/
 models
+announce.log
 
 /.relay-beta/

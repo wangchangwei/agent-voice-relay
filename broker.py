@@ -1,8 +1,9 @@
 from pathlib import Path
-import json, os, re, signal, subprocess, sys, tempfile, time
+import json, os, queue, re, signal, subprocess, sys, tempfile, threading, time
 
 MAX_PROMPT_CHARS = 15000
 AGENT_TIMEOUT_SECONDS = 290
+CODEX_EVENTS = os.environ.get("RELAY_CODEX_EVENTS", "exec")
 DEMO_DELAY_SECONDS = 12
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,180}")
 ROOT=Path(__file__).resolve().parent
@@ -148,6 +149,420 @@ def run_agent(argv, *, input, cwd, env):
             raise
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
+APPROVAL_METHODS = {
+    "item/commandExecution/requestApproval": "command",
+    "execCommandApproval": "command",
+    "item/fileChange/requestApproval": "fileChange",
+    "applyPatchApproval": "fileChange",
+    "item/permissions/requestApproval": "permissions",
+}
+
+FINAL_PHASES = (None, "final_answer")
+
+
+class AppServerUnavailable(Exception):
+    """The app-server could not be started or initialized."""
+
+
+def _params(message):
+    value = message.get("params")
+    return value if isinstance(value, dict) else {}
+
+
+def _turn_items(turn):
+    items = turn.get("items")
+    return items if isinstance(items, list) else []
+
+
+def _final_answer(items):
+    answer = ""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "agentMessage":
+            continue
+        if item.get("phase") not in FINAL_PHASES:
+            continue
+        text = item.get("text")
+        if isinstance(text, str) and text.strip():
+            answer = text.strip()
+    return answer
+
+
+class Turn:
+    """Replays app-server messages into relay job updates.
+
+    The class is deliberately free of IO so the protocol contract can be tested
+    with a synthetic transcript.
+    """
+
+    def __init__(self):
+        self.thread_id = ""
+        self.turn_id = ""
+        self.answer = ""
+        self.delta_answer = ""
+        self.final_seen = False
+        self.error = ""
+        self.terminal = None  # "done" / "failed"
+        self.approvals = []
+        self.seen_approvals = set()
+
+    def request_initialize(self, request_id=1):
+        return {
+            "jsonrpc": "2.0", "id": request_id, "method": "initialize",
+            "params": {"clientInfo": {"name": "agent-voice-relay", "version": "0.1"}},
+        }
+
+    def request_thread(self, request_id, cwd, session, sandbox, approval):
+        """Start a new thread or resume the stored one."""
+        params = {
+            "cwd": cwd,
+            "approvalPolicy": approval,
+            "sandbox": sandbox,
+        }
+        if session:
+            return {
+                "jsonrpc": "2.0", "id": request_id, "method": "thread/resume",
+                "params": {**params, "threadId": session},
+            }
+        return {"jsonrpc": "2.0", "id": request_id, "method": "thread/start", "params": params}
+
+    def read_thread(self, message):
+        body = message.get("result") if isinstance(message.get("result"), dict) else _params(message)
+        thread = body.get("thread") if isinstance(body.get("thread"), dict) else {}
+        value = thread.get("id") or thread.get("sessionId")
+        return value if isinstance(value, str) else ""
+
+    def read_turn_id(self, message):
+        body = message.get("result") if isinstance(message.get("result"), dict) else _params(message)
+        turn = body.get("turn") if isinstance(body.get("turn"), dict) else {}
+        value = turn.get("id")
+        return value if isinstance(value, str) else ""
+
+    def request_turn(self, request_id, text):
+        return {
+            "jsonrpc": "2.0", "id": request_id, "method": "turn/start",
+            "params": {"threadId": self.thread_id, "input": [{"type": "text", "text": text}]},
+        }
+
+    def _approval_text(self, method, params):
+        kind = APPROVAL_METHODS[method]
+        command = params.get("command")
+        if isinstance(command, list):
+            command = " ".join(str(part) for part in command)
+        command = command if isinstance(command, str) else ""
+        reason = params.get("reason")
+        reason = reason if isinstance(reason, str) else ""
+        if not reason and kind == "fileChange" and isinstance(params.get("grantRoot"), str):
+            reason = "需要写入 " + params["grantRoot"]
+        return kind, command.strip(), reason.strip()
+
+    def handle(self, message):
+        """Return relay updates for one server message.  Never produces a reply."""
+        updates = []
+        method = message.get("method")
+        params = _params(message)
+
+        if method == "turn/started":
+            self.turn_id = self.read_turn_id(message) or self.turn_id
+            updates.append({"state": "running", "session": self.thread_id, "turn": self.turn_id})
+            return updates
+
+        if method == "item/agentMessage/delta":
+            text = params.get("delta")
+            if isinstance(text, str):
+                self.delta_answer += text
+            return updates
+
+        if method == "item/completed":
+            item = params.get("item")
+            if isinstance(item, dict) and item.get("type") == "agentMessage":
+                if item.get("phase") in FINAL_PHASES:
+                    text = item.get("text")
+                    if isinstance(text, str) and text.strip():
+                        self.answer = text.strip()
+                        self.final_seen = True
+            return updates
+
+        if method == "error":
+            error = params.get("error") if isinstance(params.get("error"), dict) else {}
+            message_text = error.get("message")
+            if isinstance(message_text, str) and message_text.strip():
+                self.error = message_text.strip()
+            return updates
+
+        if method == "turn/completed":
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            self.turn_id = turn.get("id") or self.turn_id
+            status = turn.get("status")
+            error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
+            message_text = error.get("message")
+            if isinstance(message_text, str) and message_text.strip():
+                self.error = message_text.strip()
+            answer = _final_answer(_turn_items(turn))
+            if answer:
+                self.answer = answer
+                self.final_seen = True
+            elif not self.final_seen and self.delta_answer.strip():
+                self.answer = self.delta_answer.strip()
+            if status == "completed":
+                self.terminal = "done"
+                updates.append({"state": "done", "session": self.thread_id,
+                                "answer": self.answer.strip()})
+            elif status == "failed":
+                self.terminal = "failed"
+                updates.append({"state": "failed", "session": self.thread_id,
+                                "error": self.error})
+            elif status == "interrupted":
+                self.terminal = "failed"
+                updates.append({"state": "failed", "session": self.thread_id,
+                                "error": self.error or "这次任务被中断了。"})
+            return updates
+
+        if method in APPROVAL_METHODS and "id" in message:
+            kind, command, reason = self._approval_text(method, params)
+            key = (str(message.get("id")), kind, command)
+            if key in self.seen_approvals:
+                return updates
+            self.seen_approvals.add(key)
+            approval = {"id": message.get("id"), "kind": kind,
+                        "command": command, "reason": reason}
+            self.approvals.append(approval)
+            updates.append({"state": "waiting", "session": self.thread_id,
+                            "approvalID": str(message.get("id")),
+                            "approvalKind": kind, "approvalCommand": command,
+                            "approvalReason": reason})
+            return updates
+
+        # Other server requests (for example a tool asking for user input) are
+        # reported but also left unanswered.
+        if "id" in message and "method" in message:
+            reason = params.get("reason")
+            reason = reason if isinstance(reason, str) else str(method)
+            key = (str(message.get("id")), "request", "")
+            if key not in self.seen_approvals:
+                self.seen_approvals.add(key)
+                updates.append({"state": "waiting", "session": self.thread_id,
+                                "approvalID": str(message.get("id")),
+                                "approvalKind": "request", "approvalCommand": "",
+                                "approvalReason": reason.strip()})
+        return updates
+
+
+def _launch(cli, sandbox, approval, cwd, env):
+    command = [
+        str(cli), "app-server",
+        "-c", "mcp_servers={}",
+        "-c", f'approval_policy="{approval}"',
+        "-c", f'sandbox_mode="{sandbox}"',
+    ]
+    return subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", cwd=cwd, env=env,
+        start_new_session=True, bufsize=1,
+    )
+
+
+def _reader(stream, lines):
+    try:
+        for line in stream:
+            lines.put(line)
+    except (OSError, ValueError):
+        pass
+    finally:
+        lines.put(None)
+
+
+def run_appserver(prompt, *, cli, cwd, session="", sandbox="read-only", approval="never",
+        timeout=290, on_update=None, env=None, popen=None):
+    """Host one Codex turn and return {"state", "session", "answer", "error"}.
+
+    Raises AppServerUnavailable when the transport cannot be initialized; the
+    caller may then fall back to its stable runner.  Turn-level failures are
+    returned as state="failed" with the server's message.
+    """
+    turn = Turn()
+    try:
+        process = (popen or _launch)(cli, sandbox, approval, cwd, env)
+    except OSError as error:
+        raise AppServerUnavailable(str(error)) from error
+    lines = queue.Queue()
+    threading.Thread(target=_reader, args=(process.stdout, lines), daemon=True).start()
+    deadline = time.monotonic() + max(1, timeout)
+    request_id = 0
+    initialized = False
+    thread_requested = False
+    turn_requested = False
+    last_error = ""
+    waiting = False
+
+    def send(payload):
+        try:
+            process.stdin.write(json.dumps(payload) + "\n")
+            process.stdin.flush()
+        except (BrokenPipeError, OSError):
+            raise AppServerUnavailable("app-server 已退出。")
+
+    def update(fields):
+        if on_update:
+            on_update(fields)
+
+    def finish(state, **fields):
+        result = {"state": state, "session": turn.thread_id or session,
+                  "answer": "", "error": ""}
+        result.update(fields)
+        return result
+
+    try:
+        request_id += 1
+        send(turn.request_initialize(request_id))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if waiting:
+                    return finish("failed",
+                                  error="等待批准超过等待时间；没有自动批准，也没有执行命令。")
+                return finish("failed", error="超过等待时间，未收到完成结果。")
+            try:
+                line = lines.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                if process.poll() is not None and not lines.qsize():
+                    if not initialized:
+                        raise AppServerUnavailable("app-server 没有完成初始化。")
+                    return finish("failed", error=last_error or "app-server 没有返回完成事件。")
+                continue
+            if line is None:
+                if not initialized:
+                    raise AppServerUnavailable("app-server 没有完成初始化。")
+                return finish("failed", error=last_error or "app-server 已退出，没有返回完成事件。")
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(message, dict):
+                continue
+
+            method = message.get("method")
+            # Server responses carry our request id and a result or error.
+            if method is None and "id" in message:
+                response_id = message.get("id")
+                if response_id == 1:
+                    if "error" in message:
+                        raise AppServerUnavailable("app-server 拒绝了初始化。")
+                    initialized = True
+                    send({"jsonrpc": "2.0", "method": "initialized"})
+                    request_id += 1
+                    send(turn.request_thread(request_id, cwd, session, sandbox, approval))
+                    thread_requested = True
+                elif thread_requested and not turn.thread_id and "result" in message:
+                    thread_id = turn.read_thread(message)
+                    if not thread_id:
+                        raise AppServerUnavailable("app-server 没有返回会话。")
+                    if session and thread_id != session:
+                        return finish("failed", error="Agent 返回的会话不是原会话，未采用这次结果。")
+                    turn.thread_id = thread_id
+                    update({"state": "running", "session": thread_id})
+                    request_id += 1
+                    send(turn.request_turn(request_id, prompt))
+                    turn_requested = True
+                elif thread_requested and not turn.thread_id and "error" in message:
+                    raise AppServerUnavailable("app-server 无法打开会话。")
+                elif turn_requested and "error" in message:
+                    error = message.get("error")
+                    text = error.get("message") if isinstance(error, dict) else ""
+                    return finish("failed", error=text or "app-server 拒绝了这个任务。")
+                # Responses to initialize/thread/turn carry no extra state here.
+                continue
+
+            if method == "error":
+                params = _params(message)
+                error = params.get("error") if isinstance(params.get("error"), dict) else {}
+                text = error.get("message")
+                if isinstance(text, str) and text.strip():
+                    last_error = text.strip()
+
+            for fields in turn.handle(message):
+                if fields.get("state") == "waiting":
+                    waiting = True
+                else:
+                    waiting = False
+                update(fields)
+            if turn.terminal == "done":
+                text = turn.answer.strip()
+                if not text:
+                    return finish("failed", error="Agent 没有返回可播报的完成内容。")
+                return finish("done", answer=text)
+            if turn.terminal == "failed":
+                return finish("failed", error=turn.error)
+    finally:
+        try:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            pass
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        for stream in (process.stdin, process.stdout, process.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+
+def failure_text(raw):
+    """Prefer a specific failure reason over the generic missing-terminal text."""
+    raw = (raw or "").strip()
+    if not raw:
+        return "Agent 没有返回有效的完成事件。"
+    if re.search(r"[一-鿿]", raw):
+        return raw[:200]
+    friendly = friendly_failure("", raw)
+    if friendly == "Agent 没有返回有效的完成事件。":
+        return "Agent 报告：" + raw[:180]
+    return friendly
+
+def apply_update(current, path):
+    """Write an intermediate app-server state without dropping earlier fields."""
+    def apply(fields):
+        for key in ("state", "session", "answer", "error", "approvalID",
+                    "approvalKind", "approvalCommand", "approvalReason"):
+            if key in fields and fields[key] is not None:
+                current[key] = fields[key]
+        if current.get("state") != "waiting":
+            current["approvalID"] = ""
+            current["approvalKind"] = ""
+            current["approvalCommand"] = ""
+            current["approvalReason"] = ""
+        atomic(path, current)
+    return apply
+
+def dispatch_codex(prompt, session, env, cwd, emit):
+    """Host a Codex turn through app-server when asked, else use exec --json."""
+    if CODEX_EVENTS == "app-server":
+        try:
+            outcome = run_appserver(
+                prompt, cli=CLI["codex"], cwd=str(cwd), session=session,
+                timeout=AGENT_TIMEOUT_SECONDS, on_update=emit, env=env,
+            )
+        except AppServerUnavailable:
+            # The transport could not initialize; keep the stable exec path so
+            # a task is not silently lost. A turn-level failure is not retried.
+            pass
+        else:
+            return outcome
+    result = run_agent(command("codex", session), input=prompt, cwd=cwd, env=env)
+    final = decode("codex", result.stdout, result.returncode)
+    if final and session and final[0] and final[0] != session:
+        return {"state": "failed", "session": session, "answer": "",
+                "error": "Agent 返回的会话不是原会话，未采用这次结果。"}
+    if final:
+        return {"state": "done", "session": final[0] or session, "answer": final[1][:150000],
+                "error": ""}
+    return {"state": "failed", "session": session, "answer": "",
+            "error": failure_text(friendly_failure(result.stdout, result.stderr))}
+
 def main():
     args = sys.argv[1:]
     demo = args[:1] == ["--offline-demo"]
@@ -165,7 +580,9 @@ def main():
     jobs.mkdir(mode=0o700,exist_ok=True)
     path=jobs/(ident+".json")
     prompt=sys.stdin.read(MAX_PROMPT_CHARS + 1)
-    current={"id":ident,"agent":agent,"session":session,"state":"running","time":time.time(),"answer":"","error":""}
+    current={"id":ident,"agent":agent,"session":session,"state":"running","time":time.time(),
+             "answer":"","error":"","approvalID":"","approvalKind":"",
+             "approvalCommand":"","approvalReason":""}
     if len(prompt) > MAX_PROMPT_CHARS:
         current.update(state="failed",error="这次请求过长，未交给 Agent。请分成几段再说。")
         atomic(path,current)
@@ -180,14 +597,21 @@ def main():
         os.umask(0o077)
         env={k:v for k,v in os.environ.items() if k not in ("HERMES_KANBAN_TASK","HERMES_ACCEPT_HOOKS","HERMES_YOLO","CLAUDE_CODE_ENTRYPOINT")}
         env["PATH"]="/opt/homebrew/bin:"+str(Path.home()/".local/bin")+":/usr/bin:/bin:/usr/sbin:/sbin"
-        result=run_agent(command(agent,session),input=prompt,cwd=ROOT/"workspace",env=env)
-        final=decode(agent,result.stdout,result.returncode)
-        if final and session and final[0] and final[0] != session:
-            current.update(state="failed",error="Agent 返回的会话不是原会话，未采用这次结果。")
-        elif final:
-            current.update(state="done",session=final[0] or session,answer=final[1][:150000])
+        if agent == "codex":
+            outcome=dispatch_codex(prompt,session,env,ROOT/"workspace",apply_update(current,path))
+            current.update(state=outcome["state"],session=outcome["session"],
+                           answer=outcome["answer"],
+                           error=outcome["error"] if outcome["state"]=="done"
+                                 else failure_text(outcome["error"]))
         else:
-            current.update(state="failed",error=friendly_failure(result.stdout, result.stderr))
+            result=run_agent(command(agent,session),input=prompt,cwd=ROOT/"workspace",env=env)
+            final=decode(agent,result.stdout,result.returncode)
+            if final and session and final[0] and final[0] != session:
+                current.update(state="failed",error="Agent 返回的会话不是原会话，未采用这次结果。")
+            elif final:
+                current.update(state="done",session=final[0] or session,answer=final[1][:150000])
+            else:
+                current.update(state="failed",error=friendly_failure(result.stdout, result.stderr))
     except subprocess.TimeoutExpired: current.update(state="failed",error="超过等待时间，未收到完成结果。")
     except (OSError,ValueError): current.update(state="failed",error="本机 Agent 无法启动。")
     finally: atomic(path,current)
