@@ -69,7 +69,7 @@ open '.relay-beta/Agent 语音转接 Beta.app' --args --offline-demo
 
 - 完成：沿用现有播报规则；没有本地摘要模型时念开头并提示查看屏幕原文。
 - 失败：播明确原因（登录/权限、用量/频率、连接、超时、进程退出等），不只说「失败」。
-- 等待批准：只念请示内容，不代批。没开通话时会说明不能用嘴批准，请到窗口处理；通话中可按下面的「用嘴批准」回答。默认 `approval_policy=never`，不自动授权。
+- 等待批准：只念请示内容，不代批。没开通话时会说明不能用嘴批准，请到窗口处理；通话中可按下面的「用嘴批准」回答。app-server 事件源默认 `approval_policy=on-request`，不会自动批准；exec 路径仍是 `-a never`。
 - 去重：等待事件用 `<id>:waiting:<批准请求 id>`，终态用 `<id>`；只有正常朗读结束才写入已播。挂断后保持静音，重新通话补播一次；再次挂断重连不重复。
 - 播报记录写在运行目录的 `announce.log`，用于本机验证，不上传。
 
@@ -78,10 +78,32 @@ open '.relay-beta/Agent 语音转接 Beta.app' --args --offline-demo
 默认仍用现有的 `codex exec --json` 终态事件（`jobs/*.json` 的 done/failed），并新增进程存活检测：转接进程退出 5 秒后仍未写终态，就按「本机转接进程已退出」播报。需要 turn 级事件（包括等待批准）时可设置：
 
 ```sh
-RELAY_CODEX_EVENTS=app-server open 'Agent 语音转接.app'
+RELAY_CODEX_EVENTS=app-server RELAY_APPROVAL_POLICY=on-request open 'Agent 语音转接.app'
 ```
 
-该模式用 `codex app-server` 的 JSON-RPC：initialize → thread/start（或 thread/resume）→ turn/start，监听 turn/completed 与审批请求。审批请求先写入任务文件的 waiting 状态；通话中收到明确的批准/拒绝后，broker 才为当前请求 id 回写一条 JSON-RPC 响应（命令/文件修改），同一次等待只回写一次。等待超时后按「等待批准超时，没有自动批准」失败。合成协议回放和进程级测试见 `test_codex_appserver.py`。
+该模式用 `codex app-server` 的 JSON-RPC：initialize → thread/start（或 thread/resume）→ turn/start，监听 turn/completed 与审批请求。审批请求先写入任务文件的 waiting 状态；通话中收到明确的批准/拒绝后，broker 才为当前请求 id 回写一条 JSON-RPC 响应（命令/文件修改），同一次等待只回写一次。等待超时后按「等待批准超时，没有自动批准」失败。app-server 分支默认已是 on-request，上面的显式写法便于核对；`RELAY_APPROVAL_POLICY=never` 可关回 never。exec 默认事件源和 `-a never` 都不变。合成协议回放和进程级测试见 `test_codex_appserver.py`。
+
+### 实机试用：让 Codex 等你批准
+
+先在终端启动（Finder 启动不会带上这些环境变量）：
+
+```sh
+RELAY_CODEX_EVENTS=app-server RELAY_APPROVAL_POLICY=on-request open 'Agent 语音转接.app'
+```
+
+开始通话后发一条必须执行命令的任务，例如：
+
+> 请在当前工作目录运行命令 `touch approval-demo.txt`，然后告诉我结果。
+
+只读沙箱下写文件会触发批准。听到「Codex 在等你批准，它想运行命令：……」后，说「批准」或「不批准」。结果看运行目录的 `jobs/<任务 id>.json`：批准后任务应继续并正常结束，`workspace/approval-demo.txt` 应存在；拒绝后任务结束且文件不存在；不回答则在等待超时后失败，不会自动批准。播报记录在 `announce.log`。
+
+听不到批准提示时先查这几项：
+
+- 事件源是否真是 app-server：启动命令里要有 `RELAY_CODEX_EVENTS=app-server`，并用 `ps` 确认 `codex app-server` 进程。
+- approval_policy 是否为 on-request：启动命令不能带 `RELAY_APPROVAL_POLICY=never`；实际 codex 命令应包含 `-c approval_policy="on-request"`。
+- 任务是否真的触发了批准：只读沙箱下普通问答不会请求批准，需要写文件或运行需要授权的命令；`jobs/<id>.json` 应出现 `state:"waiting"` 和 `approvalID`。
+- 只回写 command / fileChange；permissions 请求仍需到窗口处理。
+- 供应商代理是否又返回 502 或超时；可先去掉代理直连，再重试。
 
 ## 用嘴批准（通话中）
 
@@ -94,13 +116,14 @@ RELAY_CODEX_EVENTS=app-server open 'Agent 语音转接.app'
 
 - 只认整句表态。夹带其他内容（例如「批准，然后帮我查日志」）仍按普通请求交给 Agent。
 - 有歧义（例如「批准吗」「批准还是拒绝」）会再问一句，不猜。
+- 有等待时，「好的」「行」「不要」「不行」这类日常说法不会被当成新任务派出去，只播报「这次批准还没回答。请说批准，或者不批准。」；没有等待时它们仍按普通对话处理。
 - 没有等待中的批准时说「批准」，不会派新任务，只播报「现在没有等待中的批准。」
 - 后台值守（没开通话）念到等待批准时会说明「这时不能用嘴批准，请到窗口里处理」；此时不收音、不做批准拦截。
 - 一次等待只回答一次；重复说不会重复写响应。超时规则不变：不批准、不执行，默认拒绝。
 - 当前只对 command / fileChange 两类有把握的请求回写；permissions 请求仍需到窗口处理。
-- 默认 `approval_policy` 仍是 `never`，不会自动批准。真实 Codex 上要走到这条路径，需要 owner 另行决定是否启用 on-request。
+- app-server 分支默认 `approval_policy=on-request`，exec 分支仍是 `-a never`，两者都不会自动批准。要退回完全不发批准请求，用 `RELAY_APPROVAL_POLICY=never`。
 
-本机 Codex 0.177.4 的 app-server 在实际联测中被本地供应商代理以 502 反复断开（exec 路径重试后能完成），因此本次默认保留 exec 路径。app-server 路径已用合成 app-server 验证到「等待批准」和「没有回写批准」。修复供应商问题后可直接用上面的环境变量切换。
+本机 Codex 0.177.4 的 app-server 实测会遇到本地供应商代理超时或 502；exec 路径重试后能完成。事件源默认仍是 exec，app-server 路径的批准判定已用合成回放验证；真实 Codex 联测在本机启动 turn 后供应商返回 502，未走到等待批准（详见下方迭代记录）。
 
 ## 验证过什么
 
@@ -110,7 +133,7 @@ RELAY_CODEX_EVENTS=app-server open 'Agent 语音转接.app'
 | Codex | 实测派发、只读读取合成测试文件、续接同一会话 |
 | 默认路由与播报规则 | 自测覆盖不点名走 Codex、点名覆盖、读完后去重、挂断不播 |
 | 后台值守播报 | 菜单栏常驻；真实 Codex 的完成和失败在未通话时播报；挂断静音，重连只补播一次 |
-| 等待批准 | 合成 app-server 验证：明确说批准/不批准各只回写一次，超时和无等待时不回写；真实 Codex 批准往返待 owner 启用 on-request 后实机验证 |
+| 等待批准 | 合成 app-server 验证：明确说批准/不批准各只回写一次，超时和无等待时不回写；真实 Codex app-server 已启动 turn，但本机供应商链路在审批前返回 502，未走到 waiting |
 | Claude | 已接入适配代码；首次联测遇到用量或频率限制，未确认连通 |
 | Hermes | 已接入适配代码；当前安装的隔离模型配置未跑通 |
 
@@ -132,6 +155,7 @@ RELAY_CODEX_EVENTS=app-server open 'Agent 语音转接.app'
 
 | 轮次 | 更新 | 验证 |
 | --- | --- | --- |
+| 启用批准 · 12 月 16 日 | app-server 路径默认 `approval_policy=on-request`，`RELAY_APPROVAL_POLICY=never` 可关回；修复 [#26](https://github.com/wangchangwei/agent-voice-relay/issues/26)：等待时「好的/行/不要/不行」不再被当成新任务，提示只说批准或不批准。 | 81 项 Python 测试及 Swift 自测通过；真实 app-server 启动 turn 后供应商返回 502，批准往返待链路恢复 |
 | 用嘴批准 · 12 月 16 日 | 修复 [#20](https://github.com/wangchangwei/agent-voice-relay/issues/20)：通话内明确说批准/不批准，对当前 app-server 批准请求回写一次；无等待时不派发，值守时提示到窗口处理；默认仍不自动批准。 | 73 项 Python 测试及 Swift 自测通过；真实麦克风与真实 Codex 批准往返待实机。 |
 | 后台值守 · 12 月 15 日 | 新增菜单栏常驻与后台播报：完成、失败、等待批准；挂断静音、重连补播一次、等待与终态分开去重；可选 Codex app-server 事件路径与进程存活检测。 | 65 项自动测试通过；真实 Codex 任务在未通话时完成后 1 秒内开始播报；等待批准用合成 app-server 验证且无批准回写。 |
 | 背景声补丁 · 12 月 13 日 | 修复 [#4](https://github.com/wangchangwei/agent-voice-relay/issues/4)：较响但平稳的合成背景不再堵住派发和播报；对响声和变化仍保守。 | 56 项自动测试通过，Mac 大风扇场景待验。 |

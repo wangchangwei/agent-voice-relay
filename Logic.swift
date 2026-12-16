@@ -41,6 +41,15 @@ enum VoiceApproval {
 
     static let accept = ["批准", "同意", "可以", "我批准", "我同意", "批准吧", "同意吧", "可以吧"]
     static let decline = ["不批准", "拒绝", "别运行", "不要运行", "不同意", "我拒绝", "我不同意"]
+    static let everydayAccept = ["好", "好的", "好吧", "好呀", "好嘞", "行", "行吧", "行啊",
+                                 "没问题", "嗯"]
+    static let everydayDecline = ["不要", "不要了", "不行", "不用", "不用了", "算了", "别", "别了"]
+
+    private static func spoken(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            .components(separatedBy: .whitespacesAndNewlines).joined()
+    }
 
     static func decision(_ text: String) -> String? {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -48,11 +57,16 @@ enum VoiceApproval {
         if raw.contains("？") || raw.contains("?") || raw.hasSuffix("吗") || raw.hasSuffix("呢") {
             return nil
         }
-        let spoken = raw.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-            .components(separatedBy: .whitespacesAndNewlines).joined()
-        if accept.contains(spoken) { return "accept" }
-        if decline.contains(spoken) { return "decline" }
+        let words = spoken(raw)
+        if accept.contains(words) { return "accept" }
+        if decline.contains(words) { return "decline" }
         return nil
+    }
+
+    /// Everyday yes/no such as 好的/行/不要 only matter while an approval waits.
+    static func everyday(_ text: String) -> Bool {
+        let words = spoken(text)
+        return everydayAccept.contains(words) || everydayDecline.contains(words)
     }
 
     static func ambiguous(_ text: String) -> Bool {
@@ -79,12 +93,15 @@ enum VoiceApproval {
     /// Mixed sentences return nil and stay ordinary requests.
     static func reply(_ text: String, waiting: Int, answerable: Int, answered: Bool) -> Reply? {
         if ambiguous(text), waiting > 0 { return .clarify }
-        guard let decision = decision(text) else { return nil }
-        guard waiting > 0 else { return .noPending }
-        guard answerable > 0 else { return .windowOnly }
-        guard answerable == 1 else { return .multiple }
-        guard !answered else { return .alreadyAnswered }
-        return decision == "accept" ? .accept : .decline
+        if let decision = decision(text) {
+            guard waiting > 0 else { return .noPending }
+            guard answerable > 0 else { return .windowOnly }
+            guard answerable == 1 else { return .multiple }
+            guard !answered else { return .alreadyAnswered }
+            return decision == "accept" ? .accept : .decline
+        }
+        guard waiting > 0, everyday(text) else { return nil }
+        return answered ? .alreadyAnswered : .clarify
     }
 }
 
