@@ -1,10 +1,6 @@
 name: Build and test
 
 on:
-  push:
-    branches:
-      - rd/repeat-last
-      - iteration/pm-20h
   pull_request:
     branches:
       - iteration/pm-20h
