@@ -186,10 +186,15 @@ class FixtureProcess(unittest.TestCase):
         self.server = self.root / "fake_app_server.py"
         self.server.write_text(FAKE_APP_SERVER, encoding="utf-8")
         cli = self.root / "fake-codex"
-        cli.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{self.server}" "$@"\n', encoding="utf-8")
+        cli.write_text(
+            '#!/bin/sh\n'
+            f'printf "%s\\n" "$@" > "{self.root}/argv.log"\n'
+            f'exec "{sys.executable}" "{self.server}" "$@"\n',
+            encoding="utf-8")
         cli.chmod(0o700)
         self.env = {**os.environ, "FAKE_ROOT": str(self.root),
                     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+        self.env.pop("RELAY_APPROVAL_POLICY", None)
 
     def decisions(self):
         path = self.root / "decision.log"
@@ -247,6 +252,43 @@ class FixtureProcess(unittest.TestCase):
         return sum(1 for line in log.splitlines()
                    if json.loads(line).get("id") == 99
                    and "method" not in json.loads(line))
+
+    def launch_arguments(self):
+        return (self.root / "argv.log").read_text(encoding="utf-8").splitlines()
+
+    def thread_start_params(self):
+        lines = (self.root / "stdin.log").read_text(encoding="utf-8").splitlines()
+        for line in lines:
+            message = json.loads(line)
+            if message.get("method") in ("thread/start", "thread/resume"):
+                return message.get("params", {})
+        return {}
+
+    def test_app_server_launch_defaults_to_on_request(self):
+        self.env["FAKE_MODE"] = "done"
+        outcome = broker.run_appserver(
+            "合成问题", cli=self.root / "fake-codex", cwd=str(self.root / "workspace"),
+            timeout=10, env=self.env)
+        self.assertEqual(outcome["state"], "done")
+        self.assertIn('approval_policy="on-request"', self.launch_arguments())
+        self.assertEqual(self.thread_start_params().get("approvalPolicy"), "on-request")
+
+    def test_environment_can_override_approval_policy_to_never(self):
+        self.env["FAKE_MODE"] = "done"
+        self.env["RELAY_APPROVAL_POLICY"] = "never"
+        outcome = broker.run_appserver(
+            "合成问题", cli=self.root / "fake-codex", cwd=str(self.root / "workspace"),
+            timeout=10, env=self.env)
+        self.assertEqual(outcome["state"], "done")
+        self.assertIn('approval_policy="never"', self.launch_arguments())
+        self.assertEqual(self.thread_start_params().get("approvalPolicy"), "never")
+
+    def test_exec_path_keeps_never_approval(self):
+        for session in ("", JOB_ID):
+            argv = broker.command("codex", session)
+            self.assertEqual(argv[argv.index("-a") + 1], "never")
+            self.assertNotIn("app-server", argv)
+            self.assertFalse(any("approval_policy" in part for part in argv))
 
     def test_completed_turn_returns_answer(self):
         self.env["FAKE_MODE"] = "done"

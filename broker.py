@@ -439,6 +439,12 @@ def _launch(cli, sandbox, approval, cwd, env):
     )
 
 
+def appserver_approval_policy(env=None):
+    """Voice approval needs on-request; exec keeps its own -a never."""
+    source = env if isinstance(env, dict) else os.environ
+    return source.get("RELAY_APPROVAL_POLICY") or "on-request"
+
+
 def _reader(stream, lines):
     try:
         for line in stream:
@@ -449,7 +455,7 @@ def _reader(stream, lines):
         lines.put(None)
 
 
-def run_appserver(prompt, *, cli, cwd, session="", sandbox="read-only", approval="never",
+def run_appserver(prompt, *, cli, cwd, session="", sandbox="read-only", approval=None,
         timeout=290, on_update=None, env=None, popen=None, job_id="", approvals=None):
     """Host one Codex turn and return {"state", "session", "answer", "error"}.
 
@@ -459,6 +465,8 @@ def run_appserver(prompt, *, cli, cwd, session="", sandbox="read-only", approval
     points at the private decision folder, an explicit accept/decline written
     by the app for the current request id is the only thing ever answered.
     """
+    if approval is None:
+        approval = appserver_approval_policy(env)
     turn = Turn()
     try:
         process = (popen or _launch)(cli, sandbox, approval, cwd, env)

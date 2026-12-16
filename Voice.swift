@@ -404,7 +404,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         case .multiple:
             speak(RelayAnnounce.approvalMultiple)
         case .clarify:
-            speak("这句我没有当成批准。请只说批准，或者不批准。")
+            speak("这次批准还没回答。请说批准，或者不批准。")
         case .accept, .decline:
             guard let job = chosen, let approvalID = job.approvalID, let key else {
                 speak(RelayAnnounce.approvalWindowOnly)
@@ -633,6 +633,18 @@ struct VoiceWindow: App {
             precondition(VoiceApproval.reply("批准，然后查日志", waiting:1, answerable:1,
                                              answered:false) == nil)
             precondition(VoiceApproval.reply("可以用两句话解释吗", waiting:1, answerable:1,
+                                             answered:false) == nil)
+            precondition(VoiceApproval.reply("好的", waiting:1, answerable:1,
+                                             answered:false) == VoiceApproval.Reply.clarify)
+            precondition(VoiceApproval.reply("行", waiting:1, answerable:1,
+                                             answered:false) == VoiceApproval.Reply.clarify)
+            precondition(VoiceApproval.reply("不要", waiting:1, answerable:1,
+                                             answered:false) == VoiceApproval.Reply.clarify)
+            precondition(VoiceApproval.reply("不行", waiting:1, answerable:1,
+                                             answered:false) == VoiceApproval.Reply.clarify)
+            precondition(VoiceApproval.reply("好的，然后查日志", waiting:1, answerable:1,
+                                             answered:false) == nil)
+            precondition(VoiceApproval.reply("好的", waiting:0, answerable:0,
                                              answered:false) == nil)
             let denied = JobRecord(id:"x",agent:"codex",session:"",state:"failed",time:4,answer:"",
                                    error:"没有拿到有效的登录或模型权限。")
