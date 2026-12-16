@@ -30,6 +30,34 @@ enum DeliveryRules {
         jobs.first { isPending($0.state) && !heard.contains(eventKey($0)) }
     }
 }
+
+struct SpokenAnnouncement: Equatable {
+    let state: String
+    let eventKey: String
+    let text: String
+}
+
+enum AnnouncementHistory {
+    /// Match completed announcements to SpokenJobs event order. A turn's
+    /// waiting and terminal records have different event keys.
+    static func latest(spokenKeys: [String], log: String) -> SpokenAnnouncement? {
+        var completed: [String:SpokenAnnouncement] = [:]
+        for line in log.split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: "\t", maxSplits: 4,
+                                    omittingEmptySubsequences: false)
+            guard fields.count == 5, fields[1] == "done" else { continue }
+            let eventKey = String(fields[3])
+            completed[eventKey] = SpokenAnnouncement(state:String(fields[2]),
+                                                       eventKey:eventKey,
+                                                       text:String(fields[4]))
+        }
+        for eventKey in spokenKeys.reversed() {
+            if let announcement = completed[eventKey] { return announcement }
+        }
+        return nil
+    }
+}
+
 @MainActor final class RelayJobs {
     private let dir=Bundle.main.bundleURL.deletingLastPathComponent()
     private let defaults=UserDefaults.standard
@@ -106,6 +134,12 @@ enum DeliveryRules {
     func markSpoken(_ eventKey:String) {
         var seen=defaults.stringArray(forKey:key("SpokenJobs")) ?? []
         if !seen.contains(eventKey) { seen.append(eventKey); defaults.set(seen,forKey:key("SpokenJobs")) }
+    }
+    func lastSpokenAnnouncement() -> SpokenAnnouncement? {
+        let spoken = defaults.stringArray(forKey:key("SpokenJobs")) ?? []
+        let file = dir.appendingPathComponent("announce.log")
+        guard let log = try? String(contentsOf:file, encoding:.utf8) else { return nil }
+        return AnnouncementHistory.latest(spokenKeys:spoken, log:log)
     }
     /// Local-only evidence that a result was actually handed to the speaker.
     func logAnnouncement(_ eventKey:String, state:String, phase:String, text:String) {

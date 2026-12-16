@@ -30,6 +30,8 @@ let cases: [(String, Int, Int, Bool)] = [
     ("不行", 1, 1, false),
     ("批准", 1, 1, false),
     ("不批准", 1, 1, false),
+    ("好的", 1, 0, false),
+    ("不要", 1, 0, false),
     ("好的", 0, 0, false),
     ("好的，然后查日志", 1, 1, false),
 ]
@@ -84,6 +86,10 @@ class VoiceApprovalReplay(unittest.TestCase):
     def test_waiting_everyday_no_is_not_dispatched_as_a_new_task(self):
         for text in ("不要", "不行"):
             self.assertEqual(self.reply(text), "clarify", text)
+
+    def test_permissions_only_everyday_reply_points_to_the_window(self):
+        for text in ("好的", "不要"):
+            self.assertEqual(self.reply(text, answerable=0), "windowOnly", text)
 
     def test_explicit_approval_and_rejection_are_unchanged(self):
         self.assertEqual(self.reply("批准"), "accept")

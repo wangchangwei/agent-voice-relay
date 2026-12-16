@@ -101,6 +101,7 @@ enum VoiceApproval {
             return decision == "accept" ? .accept : .decline
         }
         guard waiting > 0, everyday(text) else { return nil }
+        guard answerable > 0 else { return .windowOnly }
         return answered ? .alreadyAnswered : .clarify
     }
 }

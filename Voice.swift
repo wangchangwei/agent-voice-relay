@@ -35,6 +35,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private var answeredApprovals = Set<String>()
     private var nextJobPoll = 0.0
     private var reporting: String?
+    private var reportingState: String?
     private let engine = AVAudioEngine()
     private let reader = AVSpeechSynthesizer()
     private let recognizer = SFSpeechRecognizer(locale: zh)
@@ -109,6 +110,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             reader.stopSpeaking(at:.immediate)
             utterance = nil
             reporting = nil
+            reportingState = nil
             readCandidate = nil
         }
         active = true
@@ -147,6 +149,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         readbackDeadline?.cancel()
         chat.stop()
         reporting = nil
+        reportingState = nil
         readCandidate = nil
         backgroundStatus = ""
         restart?.cancel()
@@ -359,7 +362,14 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         let name=RelayJobs.display(agent)
         if statusQuery {
             let repeatLast = explicit == nil && input.contains("再念一遍")
-            guard let job=(repeatLast ? lastRead : relay.latest(agent)) else { speak("\(name) 还没有可播报的任务。"); return }
+            if repeatLast {
+                guard let announcement = relay.lastSpokenAnnouncement() else {
+                    speak("\(name) 还没有可播报的任务。"); return
+                }
+                repeatAnnouncement(announcement)
+                return
+            }
+            guard let job=relay.latest(agent) else { speak("\(name) 还没有可播报的任务。"); return }
             if job.state=="running" { speak("\(name) 还在处理。"); return }
             report(job)
             return
@@ -434,6 +444,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         let id=token
         closeInput()
         reporting=DeliveryRules.eventKey(job)
+        reportingState=job.state
         readCandidate=job
         let name=RelayJobs.display(job.agent)
         if job.state == "waiting" {
@@ -470,6 +481,20 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
     }
 
+    private func repeatAnnouncement(_ announcement: SpokenAnnouncement) {
+        reporting = announcement.eventKey
+        reportingState = announcement.state
+        if announcement.state == "done" {
+            readCandidate = relay.records().first {
+                $0.id == announcement.eventKey && $0.state == "done"
+            }
+        } else {
+            readCandidate = nil
+        }
+        fullResult = announcement.text
+        speak(announcement.text)
+    }
+
     private func publishReadback(_ text: String, token expected: UUID) {
         guard active, token == expected, utterance == nil, reporting != nil else { return }
         readbackDeadline?.cancel()
@@ -488,7 +513,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         speechToken = token
         utterance = item
         if let reporting {
-            relay.logAnnouncement(reporting, state:readCandidate?.state ?? "", phase:"start", text:clean)
+            relay.logAnnouncement(reporting, state:reportingState ?? readCandidate?.state ?? "",
+                                  phase:"start", text:clean)
         }
         reader.speak(item)
     }
@@ -510,10 +536,12 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         if let reporting, spoken {
             relay.markSpoken(reporting)
             if readCandidate?.state == "done" { lastRead = readCandidate }
-            relay.logAnnouncement(reporting, state:readCandidate?.state ?? "", phase:"done", text:answer)
+            relay.logAnnouncement(reporting, state:reportingState ?? readCandidate?.state ?? "",
+                                  phase:"done", text:answer)
         }
         readCandidate = nil
         reporting=nil
+        reportingState=nil
         if active { scheduleListening(playbackEnded: spoken) }
         else if !standbyHeld { phase = "后台值守" }
     }
