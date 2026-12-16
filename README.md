@@ -65,7 +65,7 @@ open '.relay-beta/Agent 语音转接 Beta.app' --args --offline-demo
 
 ## 后台值守：菜单栏播报
 
-应用启动后常驻菜单栏（波形图标），不开通话也会每秒检查本机任务记录，按顺序朗读新完成、失败或等待批准的事件。点图标可开始/结束通话、恢复后台播报、打开窗口或退出。
+应用启动后常驻菜单栏（波形图标），不开通话也会每秒检查本机任务记录，按顺序朗读新完成、失败或等待批准的事件。点图标可开始/结束通话、恢复挂断后的后台播报、打开窗口或退出。后台正在念时可点「停止播报」立即停下；这条结果仍待播，状态行会提示重新开始通话后补播一次。
 
 - 完成：沿用现有播报规则；没有本地摘要模型时念开头并提示查看屏幕原文。
 - 失败：播明确原因（登录/权限、用量/频率、连接、超时、进程退出等），不只说「失败」。
@@ -155,6 +155,7 @@ RELAY_CODEX_EVENTS=app-server RELAY_APPROVAL_POLICY=on-request open 'Agent 语�
 
 | 轮次 | 更新 | 验证 |
 | --- | --- | --- |
+| 菜单栏停止后台播报 · 12 月 17 日 | 值守朗读期间可点「停止播报」；停下后不写入已播记录、不在值守检查中重念，重新开始通话后补播一次。 | 86 项 Python 测试与 Swift 值守规则自测通过；真实菜单栏点击待实机。 |
 | 再念一遍 · 12 月 17 日 | 修复 [#24](https://github.com/wangchangwei/agent-voice-relay/issues/24)：刚听完失败或「在等你批准」时说「再念一遍」会重念刚才那条，不再跳回更早的成功回复；permissions-only 等待时说「好的」提示到窗口处理；新增 PR-only CI。 | 86 项 Python 测试及 Swift 自测通过；真实麦克风待实机。 |
 | 启用批准 · 12 月 16 日 | app-server 路径默认 `approval_policy=on-request`，`RELAY_APPROVAL_POLICY=never` 可关回；修复 [#26](https://github.com/wangchangwei/agent-voice-relay/issues/26)：等待时「好的/行/不要/不行」不再被当成新任务，提示只说批准或不批准。 | 81 项 Python 测试及 Swift 自测通过；真实 app-server 启动 turn 后供应商返回 502，批准往返待链路恢复 |
 | 用嘴批准 · 12 月 16 日 | 修复 [#20](https://github.com/wangchangwei/agent-voice-relay/issues/20)：通话内明确说批准/不批准，对当前 app-server 批准请求回写一次；无等待时不派发，值守时提示到窗口处理；默认仍不自动批准。 | 73 项 Python 测试及 Swift 自测通过；真实麦克风与真实 Codex 批准往返待实机。 |

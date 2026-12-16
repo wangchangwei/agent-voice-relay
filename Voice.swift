@@ -52,6 +52,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private(set) var standbyHeld = false
     private var standbyRunning = 0
     private var standbyPending = false
+    private var standbyStop = StandbyStopLatch()
+    private var userStoppedUtterance: ObjectIdentifier?
     private var hasTap = false
     private var turnStart = 0.0
     private var changed = 0.0
@@ -69,7 +71,20 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     }
 
     var standbySummary: String {
-        StandbyRules.summary(active:active, held:standbyHeld, running:standbyRunning, pending:standbyPending)
+        StandbyRules.summary(active:active, held:standbyHeld, running:standbyRunning,
+                             pending:standbyPending, userStopped:standbyStop.isStopped)
+    }
+
+    var canStopStandbyAnnouncement: Bool {
+        StandbyRules.canStop(active:active, speaking:utterance != nil)
+    }
+
+    func stopStandbyAnnouncement() {
+        guard let current = utterance,
+              StandbyRules.canStop(active:active, speaking:true) else { return }
+        standbyStop.markStopped()
+        userStoppedUtterance = ObjectIdentifier(current)
+        reader.stopSpeaking(at:.immediate)
     }
 
     /// Menu-bar standby is the one deliberate exception to "no call, no sound":
@@ -96,7 +111,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         standbyRunning = jobs.filter { $0.state == "running" || $0.state == "waiting" }.count
         standbyPending = relay.pendingReport(in: jobs) != nil
         guard StandbyRules.shouldAnnounce(active:active, held:standbyHeld,
-                                          pending:standbyPending, speaking:utterance != nil),
+                                          pending:standbyPending, speaking:utterance != nil,
+                                          userStopped:standbyStop.isStopped),
               let pending = relay.pendingReport(in: jobs) else { return }
         report(pending)
     }
@@ -106,9 +122,11 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         // Reconnecting ends the silence from a previous hangup and takes over
         // any standby utterance; an unmarked result is backfilled by the call.
         standbyHeld = false
+        standbyStop.beginCall()
         if utterance != nil {
             reader.stopSpeaking(at:.immediate)
             utterance = nil
+            userStoppedUtterance = nil
             reporting = nil
             reportingState = nil
             readCandidate = nil
@@ -532,8 +550,10 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private func finished(_ key: ObjectIdentifier, spoken: Bool = true) {
         guard let utterance, ObjectIdentifier(utterance) == key else { return }
         guard active ? token == speechToken : reporting != nil else { return }
+        let userStopped = userStoppedUtterance == key
+        if userStopped { userStoppedUtterance = nil }
         self.utterance = nil
-        if let reporting, spoken {
+        if let reporting, StandbyRules.shouldMarkSpoken(spoken:spoken, userStopped:userStopped) {
             relay.markSpoken(reporting)
             if readCandidate?.state == "done" { lastRead = readCandidate }
             relay.logAnnouncement(reporting, state:reportingState ?? readCandidate?.state ?? "",
@@ -686,6 +706,26 @@ struct VoiceWindow: App {
             precondition(!StandbyRules.shouldAnnounce(active:false,held:false,pending:true,speaking:true))
             precondition(StandbyRules.summary(active:false,held:true,running:0,pending:true).contains("补播"))
             precondition(StandbyRules.summary(active:false,held:false,running:2,pending:false).contains("2 个任务"))
+            precondition(StandbyRules.canStop(active:false,speaking:true))
+            precondition(!StandbyRules.canStop(active:true,speaking:true))
+            precondition(!StandbyRules.canStop(active:false,speaking:false))
+            precondition(!StandbyRules.shouldMarkSpoken(spoken:true,userStopped:true))
+            precondition(StandbyRules.shouldMarkSpoken(spoken:true,userStopped:false))
+            var standbyStop = StandbyStopLatch()
+            standbyStop.markStopped()
+            precondition(standbyStop.isStopped)
+            precondition(!StandbyRules.shouldAnnounce(active:false,held:false,pending:true,
+                                                       speaking:false,userStopped:standbyStop.isStopped))
+            precondition(StandbyRules.summary(active:false,held:false,running:0,pending:true,
+                                               userStopped:standbyStop.isStopped).contains("重新开始通话后会补播一次"))
+            let stoppedResult = JobRecord(id:"stopped",agent:"codex",session:"",state:"done",
+                                          time:6,answer:"仍待补播",error:"")
+            precondition(DeliveryRules.next([stoppedResult], heard:[])?.id == "stopped")
+            standbyStop.beginCall()
+            precondition(!standbyStop.isStopped)
+            precondition(DeliveryRules.next([stoppedResult], heard:[])?.id == "stopped")
+            precondition(StandbyRules.shouldAnnounce(active:false,held:false,pending:true,
+                                                      speaking:false,userStopped:standbyStop.isStopped))
             precondition(CallLanguage.incomplete("我想问一下，然后"))
             precondition(!CallLanguage.incomplete("这个条件已经满足。"))
             precondition(!CallLanguage.incomplete("批准"))

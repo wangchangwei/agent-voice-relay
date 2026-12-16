@@ -21,6 +21,7 @@ import AppKit
     private let statusLine = NSMenuItem(title:"后台值守", action:nil, keyEquivalent:"")
     private let startItem = NSMenuItem(title:"开始通话", action:nil, keyEquivalent:"")
     private let endItem = NSMenuItem(title:"结束通话", action:nil, keyEquivalent:"")
+    private let stopItem = NSMenuItem(title:"停止播报", action:nil, keyEquivalent:"")
     private let resumeItem = NSMenuItem(title:"恢复后台播报", action:nil, keyEquivalent:"")
     private var timer: Timer?
 
@@ -31,9 +32,11 @@ import AppKit
         menu.addItem(.separator())
         startItem.action = #selector(startCall)
         endItem.action = #selector(endCall)
+        stopItem.action = #selector(stopAnnouncement)
         resumeItem.action = #selector(resumeAnnouncements)
         menu.addItem(startItem)
         menu.addItem(endItem)
+        menu.addItem(stopItem)
         menu.addItem(resumeItem)
         menu.addItem(.separator())
         let openItem = NSMenuItem(title:"打开窗口", action:#selector(openWindow), keyEquivalent:"o")
@@ -61,6 +64,7 @@ import AppKit
         statusLine.title = summary
         startItem.isEnabled = !call.active
         endItem.isEnabled = call.active
+        stopItem.isEnabled = call.canStopStandbyAnnouncement
         resumeItem.isHidden = !call.standbyHeld
         item.button?.title = call.active ? " 通话中" : (call.standbyHeld ? " 静音" : "")
         item.button?.setAccessibilityLabel("Agent 语音转接：" + summary)
@@ -68,6 +72,7 @@ import AppKit
 
     @objc private func startCall() { call.start() }
     @objc private func endCall() { call.stop() }
+    @objc private func stopAnnouncement() { call.stopStandbyAnnouncement() }
     @objc private func resumeAnnouncements() { call.resumeStandbyAnnouncements() }
 
     @objc private func openWindow() {
