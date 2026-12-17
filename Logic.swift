@@ -107,6 +107,8 @@ enum VoiceApproval {
 }
 
 @MainActor enum RelayAnnounce {
+    static let standbyFollowUpHint = "现在不能直接追问，要接着问请先开始通话。"
+
     /// Explicit failure text: never reduce a failed job to the bare word 失败.
     static func failure(_ job: JobRecord) -> String {
         let name = RelayJobs.display(job.agent)
@@ -154,6 +156,19 @@ enum StandbyRules {
         spoken && !userStopped
     }
 
+    static func shouldPromptFollowUp(active: Bool, held: Bool, state: String,
+                                     spoken: Bool, userStopped: Bool) -> Bool {
+        !active && !held && (state == "done" || state == "failed") &&
+            shouldMarkSpoken(spoken:spoken, userStopped:userStopped)
+    }
+
+    static func lastReadAfterAnnouncement(candidate: JobRecord?, previous: JobRecord?,
+                                          spoken: Bool, userStopped: Bool) -> JobRecord? {
+        guard shouldMarkSpoken(spoken:spoken, userStopped:userStopped),
+              candidate?.state == "done" else { return previous }
+        return candidate
+    }
+
     static func shouldAnnounce(active: Bool, held: Bool, pending: Bool, speaking: Bool,
                                userStopped: Bool = false) -> Bool {
         !active && !held && !userStopped && pending && !speaking
@@ -197,6 +212,11 @@ enum CallLanguage {
     static func followUp(_ text: String) -> Bool {
         let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         return ["接着刚才", "继续刚才", "补充刚才", "追问一下"].contains { spoken.hasPrefix($0) }
+    }
+
+    static func routedAgent(explicit: String?, followUp: Bool,
+                            lastReadAgent: String?) -> String? {
+        explicit ?? (followUp ? lastReadAgent : nil)
     }
 }
 
