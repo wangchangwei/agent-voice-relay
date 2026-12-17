@@ -36,7 +36,19 @@ enum RelayReadback {
 
 enum VoiceApproval {
     enum Reply: Equatable {
-        case accept, decline, noPending, windowOnly, alreadyAnswered, clarify, multiple
+        case accept, decline, noPending, windowOnly, alreadyAnswered, clarify, multiple, waitingReminder
+    }
+
+    enum PendingInputRoute: Equatable {
+        case remind, namedOtherAgent
+    }
+
+    static let waitingReminder = "这次批准还在等，请说批准或不批准。"
+    static let namedAgentReminder = "刚才那次批准还在等。"
+
+    static func confirmation(_ text: String, pendingRoute: PendingInputRoute?) -> String {
+        guard pendingRoute == .namedOtherAgent else { return text }
+        return text + " " + namedAgentReminder
     }
 
     static let accept = ["批准", "同意", "可以", "我批准", "我同意", "批准吧", "同意吧", "可以吧"]
@@ -89,9 +101,21 @@ enum VoiceApproval {
         kind == "command" || kind == "fileChange"
     }
 
+    static func pendingInputRoute(waitingAgents: [String], explicitAgent: String?,
+                                  hasNamedTask: Bool, fresh: Bool,
+                                  statusQuery: Bool) -> PendingInputRoute? {
+        guard !waitingAgents.isEmpty else { return nil }
+        if !fresh, !statusQuery, hasNamedTask, let explicitAgent,
+           !waitingAgents.contains(explicitAgent) {
+            return .namedOtherAgent
+        }
+        return .remind
+    }
+
     /// Decide what a bare approval phrase means before it reaches an Agent.
-    /// Mixed sentences return nil and stay ordinary requests.
-    static func reply(_ text: String, waiting: Int, answerable: Int, answered: Bool) -> Reply? {
+    /// Other speech waits for approval; only a separately named Agent may receive a task.
+    static func reply(_ text: String, waiting: Int, answerable: Int, answered: Bool,
+                      pendingRoute: PendingInputRoute? = nil) -> Reply? {
         if ambiguous(text), waiting > 0 { return .clarify }
         if let decision = decision(text) {
             guard waiting > 0 else { return .noPending }
@@ -100,9 +124,13 @@ enum VoiceApproval {
             guard !answered else { return .alreadyAnswered }
             return decision == "accept" ? .accept : .decline
         }
-        guard waiting > 0, everyday(text) else { return nil }
-        guard answerable > 0 else { return .windowOnly }
-        return answered ? .alreadyAnswered : .clarify
+        guard waiting > 0 else { return nil }
+        if everyday(text) {
+            guard answerable > 0 else { return .windowOnly }
+            return answered ? .alreadyAnswered : .clarify
+        }
+        guard pendingRoute != .namedOtherAgent else { return nil }
+        return .waitingReminder
     }
 }
 
@@ -147,7 +175,6 @@ enum VoiceApproval {
     static let approvalAlreadyAnswered = "这次批准已经回答过了，没有重复提交。"
     static let approvalMultiple = "现在有多个批准请求，请在窗口里分别处理。"
     static let approvalWriteFailed = "没有把批准交出去，请到窗口里处理。"
-
 }
 
 enum StandbyRules {
@@ -197,6 +224,10 @@ struct StandbyStopLatch {
 }
 
 enum CallLanguage {
+    private static let statusPhrases = ["进度","查进度","当前进度","做到哪了","做到哪儿了",
+                                        "查到哪了","查到哪儿了","做完了吗","完成了吗","做完了没",
+                                        "结果出来了吗","怎么样了","有什么结果","结果","说一下结果","再念一遍"]
+
     static func incomplete(_ text: String) -> Bool {
         let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         if spoken.isEmpty { return true }
@@ -222,6 +253,42 @@ enum CallLanguage {
     static func routedAgent(explicit: String?, followUp: Bool,
                             lastReadAgent: String?) -> String? {
         explicit ?? (followUp ? lastReadAgent : nil)
+    }
+
+    static func hasNamedAgentTask(_ text: String, agent: String?) -> Bool {
+        guard let agent else { return false }
+        let aliases: [String]
+        switch agent {
+        case "codex": aliases = ["codex", "科德克斯"]
+        case "claude": aliases = ["claude", "克劳德"]
+        case "hermes": aliases = ["hermes", "赫尔墨斯", "爱马仕"]
+        default: return false
+        }
+        let spoken = text.lowercased()
+            .components(separatedBy:.whitespacesAndNewlines.union(.punctuationCharacters)).joined()
+        let prefixes = ["帮我让", "请让", "让", "请", "叫", "交给", "发给", "用", "换", "转给", "调用", ""]
+        for prefix in prefixes {
+            for alias in aliases {
+                let lead = prefix + alias
+                guard spoken.hasPrefix(lead) else { continue }
+                return spoken.dropFirst(lead.count).isEmpty == false
+            }
+        }
+        return false
+    }
+
+    static func statusPhrase(_ text: String, includeAgentDirective: Bool = false) -> Bool {
+        let norm = text.lowercased()
+            .components(separatedBy:.whitespacesAndNewlines.union(.punctuationCharacters)).joined()
+        let ordinary = norm.replacingOccurrences(
+            of:"^(请问|问一下|问问)?(codex|claude|hermes|科德克斯|克劳德|赫尔墨斯)?(的)?",
+            with:"", options:.regularExpression)
+        if statusPhrases.contains(ordinary) { return true }
+        guard includeAgentDirective else { return false }
+        let directed = norm.replacingOccurrences(
+            of:"^(请问|问一下|问问)?(帮我让|请让|让|叫|交给|发给|用|换|转给|调用)?(codex|claude|hermes|科德克斯|克劳德|赫尔墨斯)?(的)?",
+            with:"", options:.regularExpression)
+        return statusPhrases.contains(directed)
     }
 }
 

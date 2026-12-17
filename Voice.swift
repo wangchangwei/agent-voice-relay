@@ -421,11 +421,20 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             stop()
             return
         }
-        if handleApprovalInput(input) { return }
         let explicit = RelayJobs.named(input)
         let fresh = input.hasPrefix("新任务") || input.hasPrefix("新会话")
-        let follow = !fresh && explicit == nil && CallLanguage.followUp(input)
         let statusQuery = isStatusPhrase(input)
+        let waiting = relay.records().filter {
+            $0.state == "waiting" && !($0.approvalID ?? "").isEmpty
+        }
+        let pendingStatusQuery = !waiting.isEmpty &&
+            CallLanguage.statusPhrase(input, includeAgentDirective:true)
+        let pendingRoute = VoiceApproval.pendingInputRoute(
+            waitingAgents:waiting.map(\.agent), explicitAgent:explicit,
+            hasNamedTask:CallLanguage.hasNamedAgentTask(input, agent:explicit),
+            fresh:fresh, statusQuery:statusQuery || pendingStatusQuery)
+        if handleApprovalInput(input, waiting:waiting, pendingRoute:pendingRoute) { return }
+        let follow = !fresh && explicit == nil && CallLanguage.followUp(input)
         let focus = statusQuery ? relay.focus : nil
         let routed = CallLanguage.routedAgent(explicit:explicit, followUp:follow,
                                                lastReadAgent:lastRead?.agent) ?? focus
@@ -450,29 +459,34 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             return
         }
         if relay.latest(agent)?.state=="running" {
-            speak("\(name) 还在处理上一条。你可以等结果，或者点名另一个 Agent。")
+            speak(VoiceApproval.confirmation(
+                "\(name) 还在处理上一条。你可以等结果，或者点名另一个 Agent。",
+                pendingRoute:pendingRoute))
             return
         }
         do {
             try relay.launch(agent,input,fresh:fresh,resuming:follow ? lastRead?.session : nil)
             backgroundStatus = "\(name) 正在后台处理"
-            speak(relay.offlineDemo ? "演示开始。" : (follow ? "接着问 \(name)。" : "交给 \(name) 了。"))
-        } catch { speak("没有成功交给 \(name)。") }
+            let confirmation = relay.offlineDemo ? "演示开始。"
+                : (follow ? "接着问 \(name)。" : "交给 \(name) 了。")
+            speak(VoiceApproval.confirmation(confirmation, pendingRoute:pendingRoute))
+        } catch {
+            speak(VoiceApproval.confirmation("没有成功交给 \(name)。", pendingRoute:pendingRoute))
+        }
     }
 
     /// Bare approval phrases never become new tasks.  A mixed sentence returns
-    /// false and keeps the ordinary request path.
-    private func handleApprovalInput(_ input: String) -> Bool {
-        let waiting = relay.records().filter {
-            $0.state == "waiting" && !($0.approvalID ?? "").isEmpty
-        }
+    /// false only for a separately named Agent task while an approval waits.
+    private func handleApprovalInput(_ input: String, waiting: [JobRecord],
+                                     pendingRoute: VoiceApproval.PendingInputRoute?) -> Bool {
         let answerable = waiting.filter { VoiceApproval.answerable($0.approvalKind) }
         let chosen = answerable.last
         let key = chosen.map { $0.id + ":" + ($0.approvalID ?? "") }
         let answered = key.map { answeredApprovals.contains($0) } ?? false
         guard let reply = VoiceApproval.reply(input, waiting: waiting.count,
                                               answerable: answerable.count,
-                                              answered: answered) else {
+                                              answered: answered,
+                                              pendingRoute:pendingRoute) else {
             return false
         }
         switch reply {
@@ -486,6 +500,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             speak(RelayAnnounce.approvalMultiple)
         case .clarify:
             speak("这次批准还没回答。请说批准，或者不批准。")
+        case .waitingReminder:
+            speak(VoiceApproval.waitingReminder)
         case .accept, .decline:
             guard let job = chosen, let approvalID = job.approvalID, let key else {
                 speak(RelayAnnounce.approvalWindowOnly)
@@ -505,9 +521,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     }
 
     private func isStatusPhrase(_ text: String) -> Bool {
-        let norm=text.lowercased().components(separatedBy:.whitespacesAndNewlines.union(.punctuationCharacters)).joined()
-        let bare=norm.replacingOccurrences(of:"^(请问|问一下|问问)?(codex|claude|hermes|科德克斯|克劳德|赫尔墨斯)?(的)?",with:"",options:.regularExpression)
-        return ["进度","查进度","当前进度","做到哪了","做到哪儿了","查到哪了","查到哪儿了","做完了吗","完成了吗","做完了没","结果出来了吗","怎么样了","有什么结果","结果","说一下结果","再念一遍"].contains(bare)
+        CallLanguage.statusPhrase(text)
     }
 
     private func report(_ job: JobRecord) {
@@ -783,6 +797,37 @@ struct VoiceWindow: App {
             precondition(VoiceApproval.answerable("command"))
             precondition(VoiceApproval.answerable("fileChange"))
             precondition(!VoiceApproval.answerable("permissions"))
+            precondition(VoiceApproval.pendingInputRoute(
+                waitingAgents:["codex"], explicitAgent:RelayJobs.named("让 Claude 查一下"),
+                hasNamedTask:true,
+                fresh:false, statusQuery:false) == .namedOtherAgent)
+            precondition(VoiceApproval.pendingInputRoute(
+                waitingAgents:["codex"], explicitAgent:RelayJobs.named("让 Codex 查一下"),
+                hasNamedTask:true,
+                fresh:false, statusQuery:false) == .remind)
+            precondition(VoiceApproval.pendingInputRoute(
+                waitingAgents:["codex"], explicitAgent:RelayJobs.named("让 Claude 查一下"),
+                hasNamedTask:true,
+                fresh:true, statusQuery:false) == .remind)
+            precondition(VoiceApproval.pendingInputRoute(
+                waitingAgents:["codex"], explicitAgent:RelayJobs.named("让 Claude 查进度"),
+                hasNamedTask:true,
+                fresh:false, statusQuery:true) == .remind)
+            precondition(VoiceApproval.pendingInputRoute(
+                waitingAgents:["codex"], explicitAgent:RelayJobs.named("Claude"),
+                hasNamedTask:false, fresh:false, statusQuery:false) == .remind)
+            precondition(VoiceApproval.pendingInputRoute(
+                waitingAgents:[], explicitAgent:nil, hasNamedTask:false,
+                fresh:false, statusQuery:false) == nil)
+            precondition(!CallLanguage.hasNamedAgentTask("Claude", agent:"claude"))
+            precondition(!CallLanguage.hasNamedAgentTask("让 Claude", agent:"claude"))
+            precondition(CallLanguage.hasNamedAgentTask("让 Claude 查日志", agent:"claude"))
+            precondition(VoiceApproval.waitingReminder.contains("还在等"))
+            precondition(VoiceApproval.waitingReminder.contains("批准或不批准"))
+            precondition(!CallLanguage.statusPhrase("让 Claude 查进度"))
+            precondition(CallLanguage.statusPhrase("让 Claude 查进度", includeAgentDirective:true))
+            precondition(VoiceApproval.confirmation("交给 Claude 了。", pendingRoute:.namedOtherAgent)
+                .contains(VoiceApproval.namedAgentReminder))
             precondition(VoiceApproval.reply("批准", waiting:0, answerable:0,
                                              answered:false) == VoiceApproval.Reply.noPending)
             precondition(VoiceApproval.reply("批准", waiting:1, answerable:1,
@@ -798,9 +843,9 @@ struct VoiceWindow: App {
             precondition(VoiceApproval.reply("批准吗", waiting:1, answerable:1,
                                              answered:false) == VoiceApproval.Reply.clarify)
             precondition(VoiceApproval.reply("批准，然后查日志", waiting:1, answerable:1,
-                                             answered:false) == nil)
+                                             answered:false) == VoiceApproval.Reply.waitingReminder)
             precondition(VoiceApproval.reply("可以用两句话解释吗", waiting:1, answerable:1,
-                                             answered:false) == nil)
+                                             answered:false) == VoiceApproval.Reply.waitingReminder)
             precondition(VoiceApproval.reply("好的", waiting:1, answerable:1,
                                              answered:false) == VoiceApproval.Reply.clarify)
             precondition(VoiceApproval.reply("行", waiting:1, answerable:1,
@@ -810,7 +855,7 @@ struct VoiceWindow: App {
             precondition(VoiceApproval.reply("不行", waiting:1, answerable:1,
                                              answered:false) == VoiceApproval.Reply.clarify)
             precondition(VoiceApproval.reply("好的，然后查日志", waiting:1, answerable:1,
-                                             answered:false) == nil)
+                                             answered:false) == VoiceApproval.Reply.waitingReminder)
             precondition(VoiceApproval.reply("好的", waiting:0, answerable:0,
                                              answered:false) == nil)
             let denied = JobRecord(id:"x",agent:"codex",session:"",state:"failed",time:4,answer:"",
