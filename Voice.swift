@@ -467,7 +467,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             try relay.launch(agent,input,fresh:fresh,resuming:follow ? lastRead?.session : nil)
             backgroundStatus = "\(name) 正在后台处理"
             let confirmation = relay.offlineDemo ? "演示开始。"
-                : (follow ? "接着问 \(name)。" : "交给 \(name) 了。")
+                : RelayTaskConfirmation.text(agent:name, transcript:input, followUp:follow)
             speak(VoiceApproval.confirmation(confirmation, pendingRoute:pendingRoute))
         } catch {
             speak(VoiceApproval.confirmation("没有成功交给 \(name)。", pendingRoute:pendingRoute))
@@ -836,6 +836,32 @@ struct VoiceWindow: App {
             }
             precondition(VoiceApproval.confirmation("交给 Claude 了。", pendingRoute:.namedOtherAgent)
                 .contains(VoiceApproval.namedAgentReminder))
+            let taskConfirmation = RelayTaskConfirmation.text(
+                agent:"Codex", transcript:"看看登录失败的原因", followUp:false)
+            precondition(taskConfirmation == "交给 Codex 了，听到的是：看看登录失败的原因。")
+            let followUpConfirmation = RelayTaskConfirmation.text(
+                agent:"Claude", transcript:"用登录失败举个例子", followUp:true)
+            precondition(followUpConfirmation == "接着问 Claude，听到的是：用登录失败举个例子。")
+            let recognizedConfirmation = RelayTaskConfirmation.text(
+                agent:"Codex", transcript:"登录失败率", followUp:false)
+            precondition(recognizedConfirmation.contains("听到的是：登录失败率。"))
+            precondition(!recognizedConfirmation.contains("登录失败的原因"))
+            let fortyCharacters = String(repeating:"字", count:40)
+            let fortyCharacterConfirmation = RelayTaskConfirmation.text(
+                agent:"Codex", transcript:fortyCharacters, followUp:false)
+            precondition(fortyCharacterConfirmation ==
+                         "交给 Codex 了，听到的是：\(fortyCharacters)。")
+            let fortyOneCharacters = String(repeating:"字", count:41)
+            let truncatedConfirmation = RelayTaskConfirmation.text(
+                agent:"Codex", transcript:fortyOneCharacters, followUp:false)
+            precondition(truncatedConfirmation ==
+                         "交给 Codex 了，听到的是：\(String(fortyOneCharacters.prefix(40)))等。")
+            precondition(CallLanguage.incomplete("帮我把这个项目里的"))
+            precondition(relay_capture_ready_action(1, 1, 1, 0, 1, 0, 10, 10, 20) == 0)
+            precondition(CallLanguage.control("取消这句") == "取消这句")
+            precondition(route("结束通话") == .stop)
+            precondition(RelayAnnounce.approved("command") == "已批准，命令已交给 Codex。")
+            precondition(RelayAnnounce.declined == "已拒绝，不会执行。")
             precondition(VoiceApproval.reply("批准", waiting:0, answerable:0,
                                              answered:false) == VoiceApproval.Reply.noPending)
             precondition(VoiceApproval.reply("批准", waiting:1, answerable:1,

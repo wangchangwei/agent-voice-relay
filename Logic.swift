@@ -34,6 +34,22 @@ enum RelayReadback {
     }
 }
 
+enum RelayTaskConfirmation {
+    static let transcriptLimit = 40
+
+    static func text(agent: String, transcript: String, followUp: Bool) -> String {
+        let recognized = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpt = recognized.count > transcriptLimit
+            ? String(recognized.prefix(transcriptLimit)) + "等"
+            : recognized
+        let handoff = followUp ? "接着问 \(agent)" : "交给 \(agent) 了"
+        let needsPeriod = excerpt.unicodeScalars.last.map {
+            !CharacterSet.punctuationCharacters.contains($0)
+        } ?? true
+        return "\(handoff)，听到的是：\(excerpt)\(needsPeriod ? "。" : "")"
+    }
+}
+
 enum VoiceApproval {
     enum Reply: Equatable {
         case accept, decline, noPending, windowOnly, alreadyAnswered, clarify, multiple, waitingReminder
