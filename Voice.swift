@@ -33,6 +33,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private var lastRead: JobRecord?
     private var readCandidate: JobRecord?
     private var draft = CallDraft()
+    private var hasUnsentSentence = false
     private var cachedJobs: [JobRecord] = []
     private var answeredApprovals = Set<String>()
     private var nextJobPoll = 0.0
@@ -57,6 +58,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private var standbyStop = StandbyStopLatch()
     private var userStoppedUtterance: ObjectIdentifier?
     private var isStandbyFollowUpUtterance = false
+    private var isWindowCloseAnnouncement = false
     private var hasTap = false
     private var turnStart = 0.0
     private var changed = 0.0
@@ -160,10 +162,12 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             reportingState = nil
             readCandidate = nil
             isStandbyFollowUpUtterance = false
+            isWindowCloseAnnouncement = false
         }
         active = true
         soundGate = RelaySoundGate(floor: 0, anchor: 0, steady: 0)
         draft = CallDraft()
+        hasUnsentSentence = false
         heard = ""
         answer = ""
         refreshModel()
@@ -199,13 +203,27 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         reporting = nil
         reportingState = nil
         readCandidate = nil
+        hasUnsentSentence = false
         isStandbyFollowUpUtterance = false
+        isWindowCloseAnnouncement = false
         backgroundStatus = ""
         restart?.cancel()
         utterance = nil
         reader.stopSpeaking(at:.immediate)
         if wasActive { standbyHeld = true }
         phase = status
+    }
+
+    func windowClosed() {
+        guard active else { return }
+        let jobs = relay.records()
+        let hasOutstandingWork = jobs.contains { $0.state == "running" || $0.state == "waiting" }
+            || relay.pendingReport(in: jobs) != nil || reporting != nil
+        guard let announcement = WindowCloseRules.announcement(
+            active:active, hasUnsentSentence:hasUnsentSentence,
+            hasOutstandingWork:hasOutstandingWork) else { return }
+        stop()
+        speak(announcement, windowCloseAnnouncement:true)
     }
 
     private func closeInput() {
@@ -249,6 +267,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         lastFrameAt = nil
         if !continuingDraft {
             draft = CallDraft()
+            hasUnsentSentence = false
             heard = ""
             changed = uptime
             lastSound = changed
@@ -366,6 +385,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
                 return
             }
             draft.update(text)
+            hasUnsentSentence = true
             if heard != draft.text {
                 heard = draft.text
                 changed = uptime
@@ -390,6 +410,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private func submit(_ id: UUID) {
         guard active, token == id else { return }
         let input = heard
+        hasUnsentSentence = false
         token = UUID()
         closeInput()
         if ["取消这句", "这句不发"].contains(CallLanguage.control(draft.segment)) {
@@ -552,11 +573,12 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         speak(text)
     }
 
-    private func speak(_ text: String) {
+    private func speak(_ text: String, windowCloseAnnouncement: Bool = false) {
         let clean = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !clean.isEmpty else { if active { scheduleListening() }; return }
         answer = clean
         phase = active ? "正在朗读，暂停收音" : "正在播报后台结果"
+        isWindowCloseAnnouncement = windowCloseAnnouncement
         let item = AVSpeechUtterance(string:clean)
         item.voice = AVSpeechSynthesisVoice(language:"zh-CN")
         item.rate = 0.48
@@ -582,7 +604,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private func finished(_ key: ObjectIdentifier, spoken: Bool = true) {
         guard let utterance, ObjectIdentifier(utterance) == key else { return }
         let isStandbyFollowUp = isStandbyFollowUpUtterance
-        guard active ? token == speechToken : reporting != nil || isStandbyFollowUp else { return }
+        guard active ? token == speechToken : reporting != nil || isStandbyFollowUp
+                || isWindowCloseAnnouncement else { return }
         let userStopped = userStoppedUtterance == key
         if userStopped { userStoppedUtterance = nil }
         let shouldPromptFollowUp = StandbyRules.shouldPromptFollowUp(
@@ -604,6 +627,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         reporting=nil
         reportingState=nil
         if isStandbyFollowUp { isStandbyFollowUpUtterance = false }
+        isWindowCloseAnnouncement = false
         if active { scheduleListening(playbackEnded: spoken) }
         else if !standbyHeld {
             phase = "后台值守"
@@ -697,7 +721,7 @@ struct VoiceWindow: App {
             }
             .padding(24)
             .frame(minWidth:500,minHeight:310)
-            .onDisappear { if call.active { call.stop() } }
+            .onDisappear { call.windowClosed() }
             .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in call.stop() }
         }
     }
