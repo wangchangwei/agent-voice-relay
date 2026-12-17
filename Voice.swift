@@ -938,6 +938,7 @@ struct VoiceWindow: App {
             let permissionItem = listedApprovals.first { $0.jobID == permissionJobID }!
             precondition(!permissionItem.canAnswer && !permissionItem.canAct)
             precondition(permissionItem.guidance.contains("Codex"))
+            precondition(permissionItem.guidance.contains("选择授权范围"))
             precondition(permissionItem.guidance.contains("超时后失败"))
             precondition(permissionItem.guidance.contains("不会自动授权"))
             precondition(ApprovalWindowRules.elapsedLabel(since:waitingNow, now:waitingNow) == "等待 0 秒")
@@ -1003,9 +1004,23 @@ struct VoiceWindow: App {
                                                approvalReason:"需要网络权限")
             let permissionPrompt = RelayAnnounce.approval(permissionsWaiting)
             precondition(permissionPrompt.contains("窗口暂不支持"))
+            precondition(permissionPrompt.contains("选择授权范围"))
             precondition(permissionPrompt.contains("超时后失败"))
             precondition(permissionPrompt.contains("不会自动授权"))
             precondition(!permissionPrompt.contains("请到窗口里处理"))
+            let requestWaiting = JobRecord(id:"request",agent:"codex",session:"thread",
+                                           state:"waiting",time:0,answer:"",error:"",
+                                           approvalID:"102",approvalKind:"request",
+                                           approvalReason:"需要用户输入")
+            precondition(!VoiceApproval.answerable(requestWaiting.approvalKind))
+            precondition(VoiceApproval.reply("批准", waiting:1, answerable:0,
+                                             answered:false) == VoiceApproval.Reply.windowOnly)
+            let requestFallback = RelayAnnounce.approvalWindowOnly
+            precondition(requestFallback.contains("支持该请求的 Codex 客户端中处理"))
+            precondition(requestFallback.contains("没有相应界面"))
+            precondition(requestFallback.contains("等待超时会失败"))
+            precondition(requestFallback.contains("不会自动批准"))
+            precondition(!requestFallback.contains("权限请求"))
             try? FileManager.default.removeItem(at:approvalRoot)
             approvalDefaults.removePersistentDomain(forName:approvalSuite)
             print("PASS: approval window list, single-write action, handled state, stale IDs and permissions guidance")

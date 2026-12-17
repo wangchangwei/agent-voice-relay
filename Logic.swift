@@ -143,7 +143,7 @@ enum VoiceApproval {
     }
     static let declined = "已拒绝，不会执行。"
     static let noPendingApproval = "现在没有等待中的批准。"
-    static let approvalWindowOnly = "这类请求不能用语音转接回答。权限请求要在支持 Codex 权限请求的客户端中选择授权范围；没有相应界面时，等待超时会失败，不会自动批准或授权。"
+    static let approvalWindowOnly = "这类请求不能用语音转接回答。当前没有此类请求的答复入口，请在支持该请求的 Codex 客户端中处理；没有相应界面时，等待超时会失败，不会自动批准。"
     static let approvalAlreadyAnswered = "这次批准已经回答过了，没有重复提交。"
     static let approvalMultiple = "现在有多个批准请求，请在窗口里分别处理。"
     static let approvalWriteFailed = "没有把批准交出去，请到窗口里处理。"
