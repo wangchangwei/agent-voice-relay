@@ -29,6 +29,7 @@ func routeLabel(_ route: VoiceApproval.PendingInputRoute?) -> String {
     switch route {
     case .remind: return "remind"
     case .namedOtherAgent: return "namedOtherAgent"
+    case .statusQuery: return "statusQuery"
     }
 }
 
@@ -61,9 +62,19 @@ let routes: [(String, String, String?, [String], Bool, Bool)] = [
     ("freshOther", "让 Claude 看一下", "claude", ["codex"], true, false),
     ("bareOther", "Claude", "claude", ["codex"], false, false),
     ("bareDirective", "让 Claude", "claude", ["codex"], false, false),
+    ("statusRepeat", "再念一遍", nil, ["codex"], false,
+     CallLanguage.statusPhrase("再念一遍")),
+    ("statusProgress", "进度", nil, ["codex"], false,
+     CallLanguage.statusPhrase("进度")),
+    ("statusCheck", "查进度", nil, ["codex"], false,
+     CallLanguage.statusPhrase("查进度")),
+    ("statusResult", "结果", nil, ["codex"], false,
+     CallLanguage.statusPhrase("结果")),
     ("statusOther", "让 Claude 查进度", "claude", ["codex"], false,
      CallLanguage.statusPhrase("让 Claude 查进度", includeAgentDirective: true)),
+    ("freshStatus", "新任务再念一遍", nil, ["codex"], true, true),
     ("none", "查看日志", nil, [], false, false),
+    ("noPendingStatus", "进度", nil, [], false, true),
 ]
 for (key, text, explicitAgent, waitingAgents, fresh, statusQuery) in routes {
     let hasNamedTask = CallLanguage.hasNamedAgentTask(text, agent: explicitAgent)
@@ -71,6 +82,10 @@ for (key, text, explicitAgent, waitingAgents, fresh, statusQuery) in routes {
         waitingAgents: waitingAgents, explicitAgent: explicitAgent,
         hasNamedTask: hasNamedTask, fresh: fresh, statusQuery: statusQuery)
     print("route\t\(key)\t\(routeLabel(route))")
+    let reply = VoiceApproval.reply(text, waiting: waitingAgents.count,
+                                    answerable: waitingAgents.count, answered: false,
+                                    pendingRoute: route)
+    print("routeReply\t\(key)\t\(label(reply))")
 }
 print("confirmation\t" + VoiceApproval.confirmation(
     "交给 Claude 了。", pendingRoute: .namedOtherAgent))
@@ -112,11 +127,15 @@ class VoiceApprovalReplay(unittest.TestCase):
                                 text=True).stdout
         cls.replies = {}
         cls.waiting_routes = {}
+        cls.route_replies = {}
         for line in output.splitlines():
             parts = line.split("\t")
             if parts[0] == "route":
                 _, key, route = parts
                 cls.waiting_routes[key] = route
+            elif parts[0] == "routeReply":
+                _, key, reply = parts
+                cls.route_replies[key] = reply
             elif parts[0] == "confirmation":
                 cls.other_agent_confirmation = parts[1]
             elif parts[0] == "reminder":
@@ -134,6 +153,9 @@ class VoiceApprovalReplay(unittest.TestCase):
 
     def waiting_route(self, key):
         return self.waiting_routes[key]
+
+    def route_reply(self, key):
+        return self.route_replies[key]
 
     def test_waiting_everyday_yes_is_not_dispatched_as_a_new_task(self):
         for text in ("好的", "行"):
@@ -170,13 +192,24 @@ class VoiceApprovalReplay(unittest.TestCase):
         self.assertEqual(self.waiting_route("freshOther"), "remind")
         self.assertEqual(self.waiting_route("bareOther"), "remind")
         self.assertEqual(self.waiting_route("bareDirective"), "remind")
-        self.assertEqual(self.waiting_route("statusOther"), "remind")
+        self.assertEqual(self.waiting_route("statusOther"), "statusQuery")
         self.assertEqual(self.waiting_route("none"), "nil")
         self.assertEqual(self.pending_status, "true")
         self.assertEqual(self.ordinary_status, "false")
         self.assertEqual(self.other_agent_reply, "nil")
         self.assertEqual(self.other_agent_confirmation,
                          "交给 Claude 了。 刚才那次批准还在等。")
+
+    def test_pending_status_queries_pass_through_instead_of_reminding(self):
+        for key in ("statusRepeat", "statusProgress", "statusCheck", "statusResult", "statusOther"):
+            self.assertEqual(self.waiting_route(key), "statusQuery", key)
+            self.assertEqual(self.route_reply(key), "nil", key)
+
+    def test_fresh_prefix_still_blocks_status_passthrough_and_no_wait_is_unchanged(self):
+        self.assertEqual(self.waiting_route("freshStatus"), "remind")
+        self.assertEqual(self.route_reply("freshStatus"), "waitingReminder")
+        self.assertEqual(self.waiting_route("noPendingStatus"), "nil")
+        self.assertEqual(self.route_reply("noPendingStatus"), "nil")
 
 
 if __name__ == "__main__":
