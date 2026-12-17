@@ -22,6 +22,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         didSet { UserDefaults.standard.set(defaultAgent,forKey:"VoiceDefaultAgent") }
     }
     @Published var backgroundStatus = ""
+    @Published var pendingApprovals: [WindowApprovalItem] = []
+    @Published var approvalNotice = ""
     @Published var localSummaryEnabled = UserDefaults.standard.bool(forKey:"RelayLocalSummary") {
         didSet { UserDefaults.standard.set(localSummaryEnabled,forKey:"RelayLocalSummary") }
     }
@@ -80,6 +82,31 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         StandbyRules.canStop(active:active, speaking:utterance != nil)
     }
 
+    private func refreshPendingApprovals() {
+        pendingApprovals = relay.pendingApprovals()
+    }
+
+    func answerWindowApproval(_ approval: WindowApprovalItem, decision: String) {
+        guard approval.canAct else { return }
+        do {
+            try relay.answerApproval(jobID:approval.jobID, approvalID:approval.approvalID,
+                                     decision:decision)
+            approvalNotice = decision == "accept" ? "批准已交给 Agent，等待任务状态更新。"
+                : "拒绝已交给 Agent，等待任务状态更新。"
+        } catch let error as ApprovalWriteError {
+            switch error {
+            case .alreadyAnswered: approvalNotice = "这次批准已经处理，没有重复提交。"
+            case .stale: approvalNotice = "批准请求已更新或结束；已刷新列表，没有提交旧请求。"
+            case .decisionPending: approvalNotice = "上一条决定仍在交给 Agent，请稍后再处理。"
+            case .unsupported: approvalNotice = approval.guidance
+            case .invalid: approvalNotice = "批准信息无效，没有提交。"
+            }
+        } catch {
+            approvalNotice = "没有提交批准，请稍后重试。"
+        }
+        refreshPendingApprovals()
+    }
+
     func stopStandbyAnnouncement() {
         guard let current = utterance,
               StandbyRules.canStop(active:active, speaking:true) else { return }
@@ -107,6 +134,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     }
 
     private func standbyTick() {
+        refreshPendingApprovals()
         guard !active else { return }
         let jobs = relay.records()
         standbyRunning = jobs.filter { $0.state == "running" || $0.state == "waiting" }.count
@@ -610,6 +638,53 @@ struct VoiceWindow: App {
                 if !call.backgroundStatus.isEmpty {
                     Text(call.backgroundStatus).foregroundStyle(.secondary)
                 }
+                if !call.pendingApprovals.isEmpty {
+                    VStack(alignment:.leading, spacing:8) {
+                        Text("等待处理的批准（\(call.pendingApprovals.count)）").font(.headline)
+                        ScrollView {
+                            LazyVStack(alignment:.leading, spacing:10) {
+                                ForEach(call.pendingApprovals) { approval in
+                                    VStack(alignment:.leading, spacing:7) {
+                                        HStack {
+                                            Text("\(approval.agent) · 任务 \(approval.jobID)")
+                                                .font(.subheadline.weight(.semibold))
+                                            Spacer()
+                                            Text(approval.elapsedLabel()).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Text("请求操作：\(approval.requestedAction)")
+                                            .textSelection(.enabled)
+                                        if !approval.detail.isEmpty {
+                                            Text("说明：\(approval.detail)")
+                                                .foregroundStyle(.secondary).textSelection(.enabled)
+                                        }
+                                        if let handled = approval.handledLabel {
+                                            Text(handled).foregroundStyle(.secondary)
+                                        } else if !approval.canAnswer {
+                                            Text(approval.guidance).foregroundStyle(.secondary)
+                                        }
+                                        if approval.canAnswer {
+                                            HStack {
+                                                Button("批准") {
+                                                    call.answerWindowApproval(approval, decision:"accept")
+                                                }.disabled(!approval.canAct)
+                                                Button("拒绝") {
+                                                    call.answerWindowApproval(approval, decision:"decline")
+                                                }.disabled(!approval.canAct)
+                                            }
+                                        }
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth:.infinity, alignment:.leading)
+                                    .background(Color.secondary.opacity(0.08))
+                                    .clipShape(RoundedRectangle(cornerRadius:8))
+                                }
+                            }
+                        }.frame(maxHeight:230)
+                    }
+                }
+                if !call.approvalNotice.isEmpty {
+                    Text(call.approvalNotice).foregroundStyle(.secondary)
+                }
                 Text("你：\(call.heard.isEmpty ? "…" : call.heard)")
                 Text("助手：\(call.answer.isEmpty ? "…" : call.answer)")
                 if !call.fullResult.isEmpty {
@@ -818,6 +893,137 @@ struct VoiceWindow: App {
             let tooLong = String(repeating:"示例", count:301)
             precondition(RelayReadback.text(tooLong, summary:"不能覆盖原文。") == RelayReadback.text(tooLong))
             precondition(RelayReadback.text(String(repeating:"字", count:115)).count == 115)
+            let approvalRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("relay-approval-test-\(UUID().uuidString)", isDirectory:true)
+            let approvalJobs = approvalRoot.appendingPathComponent("jobs", isDirectory:true)
+            let approvalSuite = "RelayApprovalTest-\(UUID().uuidString)"
+            let approvalDefaults = UserDefaults(suiteName:approvalSuite)!
+            try! FileManager.default.createDirectory(at:approvalJobs, withIntermediateDirectories:true)
+            let approvalJobID = UUID().uuidString
+            let fileJobID = UUID().uuidString
+            let permissionJobID = UUID().uuidString
+            let writeApprovalRecord: (String,String,String,String,String,String) -> Void = {
+                jobID, approvalID, kind, command, reason, state in
+                let record: [String:Any] = [
+                    "id":jobID, "agent":"codex", "session":"thread",
+                    "state":state, "time":Date().timeIntervalSince1970 - 120,
+                    "answer":"", "error":"", "approvalID":approvalID,
+                    "approvalKind":kind, "approvalCommand":command,
+                    "approvalReason":reason
+                ]
+                try! JSONSerialization.data(withJSONObject:record)
+                    .write(to:approvalJobs.appendingPathComponent("\(jobID).json"))
+            }
+            writeApprovalRecord(approvalJobID, "99", "command", "touch approved.marker",
+                                "需要写文件", "waiting")
+            writeApprovalRecord(fileJobID, "100", "fileChange", "", "需要修改 workspace/result.txt", "waiting")
+            writeApprovalRecord(permissionJobID, "101", "permissions", "", "需要网络权限", "waiting")
+            let waitingNow = Date()
+            for (jobID, seconds) in [(approvalJobID,90.0),(fileJobID,60.0),(permissionJobID,30.0)] {
+                try! FileManager.default.setAttributes(
+                    [.modificationDate:waitingNow.addingTimeInterval(-seconds)],
+                    ofItemAtPath:approvalJobs.appendingPathComponent("\(jobID).json").path)
+            }
+            let approvalRelay = RelayJobs(directory:approvalRoot, defaults:approvalDefaults)
+            let listedApprovals = approvalRelay.pendingApprovals()
+            precondition(listedApprovals.count == 3)
+            precondition(Set(listedApprovals.map(\.id)).count == 3)
+            precondition(listedApprovals[0].jobID == approvalJobID)
+            precondition(listedApprovals[0].agent == "Codex")
+            precondition(listedApprovals[0].requestedAction.contains("touch approved.marker"))
+            precondition(listedApprovals[0].elapsedLabel(now:waitingNow).contains("1 分 30 秒"))
+            precondition(listedApprovals[1].jobID == fileJobID)
+            precondition(listedApprovals[1].requestedAction == "修改文件")
+            precondition(listedApprovals[1].detail.contains("workspace/result.txt"))
+            let permissionItem = listedApprovals.first { $0.jobID == permissionJobID }!
+            precondition(!permissionItem.canAnswer && !permissionItem.canAct)
+            precondition(permissionItem.guidance.contains("Codex"))
+            precondition(permissionItem.guidance.contains("选择授权范围"))
+            precondition(permissionItem.guidance.contains("超时后失败"))
+            precondition(permissionItem.guidance.contains("不会自动授权"))
+            precondition(ApprovalWindowRules.elapsedLabel(since:waitingNow, now:waitingNow) == "等待 0 秒")
+
+            let selected = listedApprovals.first { $0.jobID == fileJobID }!
+            try! approvalRelay.answerApproval(jobID:selected.jobID, approvalID:selected.approvalID,
+                                              decision:"decline")
+            let decisionPath = approvalRoot.appendingPathComponent(
+                "approvals/\(fileJobID)/decision.json")
+            let firstWrite = try! Data(contentsOf:decisionPath)
+            let payload = try! JSONSerialization.jsonObject(with:firstWrite) as! [String:Any]
+            precondition(Set(payload.keys) == Set(["approvalID","decision"]))
+            precondition(payload["approvalID"] as? String == "100")
+            precondition(payload["decision"] as? String == "decline")
+            do {
+                try approvalRelay.answerApproval(jobID:selected.jobID, approvalID:selected.approvalID,
+                                                  decision:"accept")
+                preconditionFailure("the same approval wait must not be written twice")
+            } catch let error as ApprovalWriteError {
+                precondition(error == .alreadyAnswered)
+            } catch { preconditionFailure("unexpected approval write error: \(error)") }
+            precondition((try! Data(contentsOf:decisionPath)) == firstWrite)
+            let afterAction = approvalRelay.pendingApprovals()
+            let handled = afterAction.first { $0.jobID == fileJobID }!
+            precondition(handled.handledDecision == "decline" && !handled.canAct)
+            precondition(handled.handledLabel?.contains("已拒绝") == true)
+            precondition(afterAction.first { $0.jobID == approvalJobID }?.canAct == true)
+            try? FileManager.default.removeItem(at:decisionPath)
+            let relaunchedRelay = RelayJobs(directory:approvalRoot, defaults:approvalDefaults)
+            let relaunchedItem = relaunchedRelay.pendingApprovals().first { $0.jobID == fileJobID }!
+            precondition(relaunchedItem.handledDecision == "decline" && !relaunchedItem.canAct)
+            do {
+                try relaunchedRelay.answerApproval(jobID:fileJobID, approvalID:"100", decision:"accept")
+                preconditionFailure("a relaunched window must retain the handled state")
+            } catch let error as ApprovalWriteError {
+                precondition(error == .alreadyAnswered)
+            } catch { preconditionFailure("unexpected relaunched approval error: \(error)") }
+
+            writeApprovalRecord(approvalJobID, "102", "command", "touch new-request.marker",
+                                "新的批准请求", "waiting")
+            do {
+                try approvalRelay.answerApproval(jobID:approvalJobID, approvalID:"99", decision:"accept")
+                preconditionFailure("a stale button must not answer a different approval id")
+            } catch let error as ApprovalWriteError {
+                precondition(error == .stale)
+            } catch { preconditionFailure("unexpected stale approval error: \(error)") }
+            precondition(!FileManager.default.fileExists(atPath:approvalRoot
+                .appendingPathComponent("approvals/\(approvalJobID)/decision.json").path))
+            precondition(approvalRelay.pendingApprovals().first { $0.jobID == approvalJobID }?.approvalID == "102")
+
+            writeApprovalRecord(fileJobID, "100", "fileChange", "", "需要修改 workspace/result.txt", "done")
+            precondition(!approvalRelay.pendingApprovals().contains { $0.jobID == fileJobID })
+            do {
+                try approvalRelay.answerApproval(jobID:permissionJobID, approvalID:"101", decision:"accept")
+                preconditionFailure("unsupported permission approval must not be written")
+            } catch let error as ApprovalWriteError {
+                precondition(error == .unsupported)
+            } catch { preconditionFailure("unexpected permission approval error: \(error)") }
+
+            let permissionsWaiting = JobRecord(id:permissionJobID,agent:"codex",session:"thread",
+                                               state:"waiting",time:0,answer:"",error:"",
+                                               approvalID:"101",approvalKind:"permissions",
+                                               approvalReason:"需要网络权限")
+            let permissionPrompt = RelayAnnounce.approval(permissionsWaiting)
+            precondition(permissionPrompt.contains("窗口暂不支持"))
+            precondition(permissionPrompt.contains("选择授权范围"))
+            precondition(permissionPrompt.contains("超时后失败"))
+            precondition(permissionPrompt.contains("不会自动授权"))
+            precondition(!permissionPrompt.contains("请到窗口里处理"))
+            let requestWaiting = JobRecord(id:"request",agent:"codex",session:"thread",
+                                           state:"waiting",time:0,answer:"",error:"",
+                                           approvalID:"102",approvalKind:"request",
+                                           approvalReason:"需要用户输入")
+            precondition(!VoiceApproval.answerable(requestWaiting.approvalKind))
+            precondition(VoiceApproval.reply("批准", waiting:1, answerable:0,
+                                             answered:false) == VoiceApproval.Reply.windowOnly)
+            let requestFallback = RelayAnnounce.approvalWindowOnly
+            precondition(requestFallback.contains("支持该请求的 Codex 客户端中处理"))
+            precondition(requestFallback.contains("没有相应界面"))
+            precondition(requestFallback.contains("等待超时会失败"))
+            precondition(requestFallback.contains("不会自动批准"))
+            precondition(!requestFallback.contains("权限请求"))
+            try? FileManager.default.removeItem(at:approvalRoot)
+            approvalDefaults.removePersistentDomain(forName:approvalSuite)
+            print("PASS: approval window list, single-write action, handled state, stale IDs and permissions guidance")
             print("PASS: Codex default, explicit overrides, progress agent and safe result delivery")
         } else if CommandLine.arguments.contains("--probe") {
             print("FoundationModels:", SystemLanguageModel.default.availability)
