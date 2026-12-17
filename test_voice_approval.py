@@ -20,6 +20,15 @@ func label(_ reply: VoiceApproval.Reply?) -> String {
     case .alreadyAnswered: return "alreadyAnswered"
     case .clarify: return "clarify"
     case .multiple: return "multiple"
+    case .waitingReminder: return "waitingReminder"
+    }
+}
+
+func routeLabel(_ route: VoiceApproval.PendingInputRoute?) -> String {
+    guard let route = route else { return "nil" }
+    switch route {
+    case .remind: return "remind"
+    case .namedOtherAgent: return "namedOtherAgent"
     }
 }
 
@@ -34,6 +43,8 @@ let cases: [(String, Int, Int, Bool)] = [
     ("不要", 1, 0, false),
     ("好的", 0, 0, false),
     ("好的，然后查日志", 1, 1, false),
+    ("这个命令会改什么", 1, 1, false),
+    ("批准，然后查日志", 1, 1, false),
 ]
 
 for (text, waiting, answerable, answered) in cases {
@@ -41,6 +52,34 @@ for (text, waiting, answerable, answered) in cases {
                                     answered: answered)
     print("\(text)\t\(waiting)\t\(answerable)\t\(answered)\t\(label(reply))")
 }
+
+let routes: [(String, String, String?, [String], Bool, Bool)] = [
+    ("question", "这个命令会改什么", nil, ["codex"], false, false),
+    ("mixed", "批准，然后查日志", nil, ["codex"], false, false),
+    ("other", "让 Claude 看一下", "claude", ["codex"], false, false),
+    ("same", "让 Codex 看一下", "codex", ["codex"], false, false),
+    ("freshOther", "让 Claude 看一下", "claude", ["codex"], true, false),
+    ("bareOther", "Claude", "claude", ["codex"], false, false),
+    ("bareDirective", "让 Claude", "claude", ["codex"], false, false),
+    ("statusOther", "让 Claude 查进度", "claude", ["codex"], false,
+     CallLanguage.statusPhrase("让 Claude 查进度", includeAgentDirective: true)),
+    ("none", "查看日志", nil, [], false, false),
+]
+for (key, text, explicitAgent, waitingAgents, fresh, statusQuery) in routes {
+    let hasNamedTask = CallLanguage.hasNamedAgentTask(text, agent: explicitAgent)
+    let route = VoiceApproval.pendingInputRoute(
+        waitingAgents: waitingAgents, explicitAgent: explicitAgent,
+        hasNamedTask: hasNamedTask, fresh: fresh, statusQuery: statusQuery)
+    print("route\t\(key)\t\(routeLabel(route))")
+}
+print("confirmation\t" + VoiceApproval.confirmation(
+    "交给 Claude 了。", pendingRoute: .namedOtherAgent))
+print("reminder\t" + VoiceApproval.waitingReminder)
+print("status\t" + String(CallLanguage.statusPhrase("让 Claude 查进度", includeAgentDirective: true))
+      + "\t" + String(CallLanguage.statusPhrase("让 Claude 查进度")))
+print("otherAgentReply\t" + label(VoiceApproval.reply(
+    "让 Claude 看一下", waiting: 1, answerable: 1, answered: false,
+    pendingRoute: .namedOtherAgent)))
 '''
 
 
@@ -72,12 +111,29 @@ class VoiceApprovalReplay(unittest.TestCase):
         output = subprocess.run([str(binary)], check=True, capture_output=True,
                                 text=True).stdout
         cls.replies = {}
+        cls.waiting_routes = {}
         for line in output.splitlines():
-            text, waiting, answerable, answered, reply = line.split("\t")
-            cls.replies[(text, int(waiting), int(answerable), answered == "True")] = reply
+            parts = line.split("\t")
+            if parts[0] == "route":
+                _, key, route = parts
+                cls.waiting_routes[key] = route
+            elif parts[0] == "confirmation":
+                cls.other_agent_confirmation = parts[1]
+            elif parts[0] == "reminder":
+                cls.waiting_reminder = parts[1]
+            elif parts[0] == "otherAgentReply":
+                cls.other_agent_reply = parts[1]
+            elif parts[0] == "status":
+                cls.pending_status, cls.ordinary_status = parts[1:]
+            else:
+                text, waiting, answerable, answered, reply = parts
+                cls.replies[(text, int(waiting), int(answerable), answered == "True")] = reply
 
     def reply(self, text, *, waiting=1, answerable=1, answered=False):
         return self.replies[(text, waiting, answerable, answered)]
+
+    def waiting_route(self, key):
+        return self.waiting_routes[key]
 
     def test_waiting_everyday_yes_is_not_dispatched_as_a_new_task(self):
         for text in ("好的", "行"):
@@ -100,8 +156,27 @@ class VoiceApprovalReplay(unittest.TestCase):
         # phrase continues through the normal request dispatch.
         self.assertEqual(self.reply("好的", waiting=0, answerable=0), "nil")
 
-    def test_mixed_sentence_is_still_an_ordinary_request(self):
-        self.assertEqual(self.reply("好的，然后查日志"), "nil")
+    def test_mixed_sentence_waits_instead_of_becoming_an_ordinary_request(self):
+        for text in ("好的，然后查日志", "批准，然后查日志"):
+            self.assertEqual(self.reply(text), "waitingReminder", text)
+
+    def test_question_about_waiting_command_is_not_an_ordinary_request(self):
+        self.assertEqual(self.reply("这个命令会改什么"), "waitingReminder")
+        self.assertEqual(self.waiting_reminder, "这次批准还在等，请说批准或不批准。")
+
+    def test_only_an_explicit_other_agent_can_receive_a_task_while_waiting(self):
+        self.assertEqual(self.waiting_route("other"), "namedOtherAgent")
+        self.assertEqual(self.waiting_route("same"), "remind")
+        self.assertEqual(self.waiting_route("freshOther"), "remind")
+        self.assertEqual(self.waiting_route("bareOther"), "remind")
+        self.assertEqual(self.waiting_route("bareDirective"), "remind")
+        self.assertEqual(self.waiting_route("statusOther"), "remind")
+        self.assertEqual(self.waiting_route("none"), "nil")
+        self.assertEqual(self.pending_status, "true")
+        self.assertEqual(self.ordinary_status, "false")
+        self.assertEqual(self.other_agent_reply, "nil")
+        self.assertEqual(self.other_agent_confirmation,
+                         "交给 Claude 了。 刚才那次批准还在等。")
 
 
 if __name__ == "__main__":
