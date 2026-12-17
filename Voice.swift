@@ -423,16 +423,15 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
         let explicit = RelayJobs.named(input)
         let fresh = input.hasPrefix("新任务") || input.hasPrefix("新会话")
-        let statusQuery = isStatusPhrase(input)
         let waiting = relay.records().filter {
             $0.state == "waiting" && !($0.approvalID ?? "").isEmpty
         }
-        let pendingStatusQuery = !waiting.isEmpty &&
-            CallLanguage.statusPhrase(input, includeAgentDirective:true)
+        let statusQuery = isStatusPhrase(input) ||
+            (!waiting.isEmpty && CallLanguage.statusPhrase(input, includeAgentDirective:true))
         let pendingRoute = VoiceApproval.pendingInputRoute(
             waitingAgents:waiting.map(\.agent), explicitAgent:explicit,
             hasNamedTask:CallLanguage.hasNamedAgentTask(input, agent:explicit),
-            fresh:fresh, statusQuery:statusQuery || pendingStatusQuery)
+            fresh:fresh, statusQuery:statusQuery)
         if handleApprovalInput(input, waiting:waiting, pendingRoute:pendingRoute) { return }
         let follow = !fresh && explicit == nil && CallLanguage.followUp(input)
         let focus = statusQuery ? relay.focus : nil
@@ -475,8 +474,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         }
     }
 
-    /// Bare approval phrases never become new tasks.  A mixed sentence returns
-    /// false only for a separately named Agent task while an approval waits.
+    /// Handle approval replies and ordinary pending speech. Status queries and
+    /// separately named other-Agent tasks continue through submit's normal routes.
     private func handleApprovalInput(_ input: String, waiting: [JobRecord],
                                      pendingRoute: VoiceApproval.PendingInputRoute?) -> Bool {
         let answerable = waiting.filter { VoiceApproval.answerable($0.approvalKind) }
@@ -812,7 +811,7 @@ struct VoiceWindow: App {
             precondition(VoiceApproval.pendingInputRoute(
                 waitingAgents:["codex"], explicitAgent:RelayJobs.named("让 Claude 查进度"),
                 hasNamedTask:true,
-                fresh:false, statusQuery:true) == .remind)
+                fresh:false, statusQuery:true) == .statusQuery)
             precondition(VoiceApproval.pendingInputRoute(
                 waitingAgents:["codex"], explicitAgent:RelayJobs.named("Claude"),
                 hasNamedTask:false, fresh:false, statusQuery:false) == .remind)
@@ -826,6 +825,15 @@ struct VoiceWindow: App {
             precondition(VoiceApproval.waitingReminder.contains("批准或不批准"))
             precondition(!CallLanguage.statusPhrase("让 Claude 查进度"))
             precondition(CallLanguage.statusPhrase("让 Claude 查进度", includeAgentDirective:true))
+            for phrase in ["再念一遍", "进度", "查进度", "结果"] {
+                precondition(CallLanguage.statusPhrase(phrase))
+                precondition(VoiceApproval.pendingInputRoute(
+                    waitingAgents:["codex"], explicitAgent:nil, hasNamedTask:false,
+                    fresh:false, statusQuery:true) == .statusQuery)
+                precondition(VoiceApproval.reply(
+                    phrase, waiting:1, answerable:1, answered:false,
+                    pendingRoute:.statusQuery) == nil)
+            }
             precondition(VoiceApproval.confirmation("交给 Claude 了。", pendingRoute:.namedOtherAgent)
                 .contains(VoiceApproval.namedAgentReminder))
             precondition(VoiceApproval.reply("批准", waiting:0, answerable:0,

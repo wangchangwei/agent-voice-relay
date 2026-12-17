@@ -40,7 +40,7 @@ enum VoiceApproval {
     }
 
     enum PendingInputRoute: Equatable {
-        case remind, namedOtherAgent
+        case remind, namedOtherAgent, statusQuery
     }
 
     static let waitingReminder = "这次批准还在等，请说批准或不批准。"
@@ -105,15 +105,16 @@ enum VoiceApproval {
                                   hasNamedTask: Bool, fresh: Bool,
                                   statusQuery: Bool) -> PendingInputRoute? {
         guard !waitingAgents.isEmpty else { return nil }
-        if !fresh, !statusQuery, hasNamedTask, let explicitAgent,
+        if !fresh, statusQuery { return .statusQuery }
+        if !fresh, hasNamedTask, let explicitAgent,
            !waitingAgents.contains(explicitAgent) {
             return .namedOtherAgent
         }
         return .remind
     }
 
-    /// Decide what a bare approval phrase means before it reaches an Agent.
-    /// Other speech waits for approval; only a separately named Agent may receive a task.
+    /// Preserve approval meanings while keeping other pending speech out of Agents.
+    /// Status queries and separately named other-Agent tasks pass to the caller.
     static func reply(_ text: String, waiting: Int, answerable: Int, answered: Bool,
                       pendingRoute: PendingInputRoute? = nil) -> Reply? {
         if ambiguous(text), waiting > 0 { return .clarify }
@@ -129,6 +130,7 @@ enum VoiceApproval {
             guard answerable > 0 else { return .windowOnly }
             return answered ? .alreadyAnswered : .clarify
         }
+        if pendingRoute == .statusQuery { return nil }
         guard pendingRoute != .namedOtherAgent else { return nil }
         return .waitingReminder
     }
