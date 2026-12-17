@@ -54,6 +54,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
     private var standbyPending = false
     private var standbyStop = StandbyStopLatch()
     private var userStoppedUtterance: ObjectIdentifier?
+    private var isStandbyFollowUpUtterance = false
     private var hasTap = false
     private var turnStart = 0.0
     private var changed = 0.0
@@ -130,6 +131,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
             reporting = nil
             reportingState = nil
             readCandidate = nil
+            isStandbyFollowUpUtterance = false
         }
         active = true
         soundGate = RelaySoundGate(floor: 0, anchor: 0, steady: 0)
@@ -169,6 +171,7 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         reporting = nil
         reportingState = nil
         readCandidate = nil
+        isStandbyFollowUpUtterance = false
         backgroundStatus = ""
         restart?.cancel()
         utterance = nil
@@ -375,7 +378,8 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
         let follow = !fresh && explicit == nil && CallLanguage.followUp(input)
         let statusQuery = isStatusPhrase(input)
         let focus = statusQuery ? relay.focus : nil
-        let routed = explicit ?? (follow ? lastRead?.agent : nil) ?? focus
+        let routed = CallLanguage.routedAgent(explicit:explicit, followUp:follow,
+                                               lastReadAgent:lastRead?.agent) ?? focus
         let agent = routed ?? RelayJobs.selectedAgent(input, defaultAgent:defaultAgent)
         let name=RelayJobs.display(agent)
         if statusQuery {
@@ -549,21 +553,37 @@ let prompt = "你是本机普通话语音聊天助手。用自然简体中文回
 
     private func finished(_ key: ObjectIdentifier, spoken: Bool = true) {
         guard let utterance, ObjectIdentifier(utterance) == key else { return }
-        guard active ? token == speechToken : reporting != nil else { return }
+        let isStandbyFollowUp = isStandbyFollowUpUtterance
+        guard active ? token == speechToken : reporting != nil || isStandbyFollowUp else { return }
         let userStopped = userStoppedUtterance == key
         if userStopped { userStoppedUtterance = nil }
+        let shouldPromptFollowUp = StandbyRules.shouldPromptFollowUp(
+            active:active, held:standbyHeld, state:reportingState ?? readCandidate?.state ?? "",
+            spoken:spoken, userStopped:userStopped)
         self.utterance = nil
-        if let reporting, StandbyRules.shouldMarkSpoken(spoken:spoken, userStopped:userStopped) {
-            relay.markSpoken(reporting)
-            if readCandidate?.state == "done" { lastRead = readCandidate }
-            relay.logAnnouncement(reporting, state:reportingState ?? readCandidate?.state ?? "",
-                                  phase:"done", text:answer)
+        if let reporting {
+            let shouldMarkSpoken = StandbyRules.shouldMarkSpoken(spoken:spoken, userStopped:userStopped)
+            if shouldMarkSpoken { relay.markSpoken(reporting) }
+            lastRead = StandbyRules.lastReadAfterAnnouncement(candidate:readCandidate,
+                                                               previous:lastRead, spoken:spoken,
+                                                               userStopped:userStopped)
+            if shouldMarkSpoken {
+                relay.logAnnouncement(reporting, state:reportingState ?? readCandidate?.state ?? "",
+                                      phase:"done", text:answer)
+            }
         }
         readCandidate = nil
         reporting=nil
         reportingState=nil
+        if isStandbyFollowUp { isStandbyFollowUpUtterance = false }
         if active { scheduleListening(playbackEnded: spoken) }
-        else if !standbyHeld { phase = "后台值守" }
+        else if !standbyHeld {
+            phase = "后台值守"
+            if shouldPromptFollowUp {
+                isStandbyFollowUpUtterance = true
+                speak(RelayAnnounce.standbyFollowUpHint)
+            }
+        }
     }
 }
 
@@ -700,6 +720,41 @@ struct VoiceWindow: App {
             precondition(!RelayAnnounce.failure(denied).hasSuffix("失败。"))
             let silent = JobRecord(id:"y",agent:"codex",session:"",state:"failed",time:5,answer:"",error:"")
             precondition(RelayAnnounce.failure(silent).contains("没有收到具体原因"))
+            precondition(RelayAnnounce.standbyFollowUpHint.contains("不能直接追问"))
+            precondition(RelayAnnounce.standbyFollowUpHint.contains("先开始通话"))
+            precondition(RelayAnnounce.standbyFollowUpHint.count <= 24)
+            precondition(StandbyRules.shouldPromptFollowUp(active:false,held:false,state:"done",
+                                                            spoken:true,userStopped:false))
+            precondition(StandbyRules.shouldPromptFollowUp(active:false,held:false,state:"failed",
+                                                            spoken:true,userStopped:false))
+            precondition(!StandbyRules.shouldPromptFollowUp(active:false,held:false,state:"waiting",
+                                                             spoken:true,userStopped:false))
+            precondition(!StandbyRules.shouldPromptFollowUp(active:true,held:false,state:"done",
+                                                             spoken:true,userStopped:false))
+            precondition(!StandbyRules.shouldPromptFollowUp(active:false,held:true,state:"done",
+                                                             spoken:true,userStopped:false))
+            precondition(!StandbyRules.shouldPromptFollowUp(active:false,held:false,state:"done",
+                                                             spoken:false,userStopped:false))
+            precondition(!StandbyRules.shouldPromptFollowUp(active:false,held:false,state:"done",
+                                                             spoken:true,userStopped:true))
+            let standbyResult = JobRecord(id:"standby",agent:"hermes",session:"session-1",state:"done",
+                                          time:6,answer:"后台结果",error:"")
+            let lastReadAfterStandby = StandbyRules.lastReadAfterAnnouncement(
+                candidate:standbyResult,previous:nil,spoken:true,userStopped:false)
+            precondition(lastReadAfterStandby?.id == "standby")
+            precondition(StandbyRules.lastReadAfterAnnouncement(
+                candidate:standbyResult,previous:nil,spoken:true,userStopped:true) == nil)
+            let failedAfterStandby = JobRecord(id:"failed",agent:"claude",session:"session-2",state:"failed",
+                                               time:7,answer:"",error:"连接失败")
+            precondition(StandbyRules.lastReadAfterAnnouncement(
+                candidate:failedAfterStandby,previous:lastReadAfterStandby,
+                spoken:true,userStopped:false)?.id == "standby")
+            precondition(CallLanguage.routedAgent(explicit:nil,followUp:true,
+                                                  lastReadAgent:lastReadAfterStandby?.agent) == "hermes")
+            precondition(CallLanguage.routedAgent(explicit:"codex",followUp:true,
+                                                  lastReadAgent:lastReadAfterStandby?.agent) == "codex")
+            precondition(CallLanguage.routedAgent(explicit:nil,followUp:false,
+                                                  lastReadAgent:lastReadAfterStandby?.agent) == nil)
             precondition(StandbyRules.shouldAnnounce(active:false,held:false,pending:true,speaking:false))
             precondition(!StandbyRules.shouldAnnounce(active:true,held:false,pending:true,speaking:false))
             precondition(!StandbyRules.shouldAnnounce(active:false,held:true,pending:true,speaking:false))
