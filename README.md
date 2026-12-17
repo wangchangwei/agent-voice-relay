@@ -70,7 +70,7 @@ open '.relay-beta/Agent 语音转接 Beta.app' --args --offline-demo
 - 完成：沿用现有播报规则；没有本地摘要模型时念开头并提示查看屏幕原文。
 - 失败：播明确原因（登录/权限、用量/频率、连接、超时、进程退出等），不只说「失败」。
 - 接着追问：后台完成或失败结果播完后，提示「现在不能直接追问，要接着问请先开始通话。」；等待批准只保留窗口处理提示，通话中不加这句，挂断后保持静音。
-- 等待批准：只念请示内容，不代批。没开通话时会说明不能用嘴批准，请到窗口处理；通话中可按下面的「用嘴批准」回答。app-server 事件源默认 `approval_policy=on-request`，不会自动批准；exec 路径仍是 `-a never`。
+- 等待批准：只念请示内容，不代批。没开通话时，command / fileChange 会在窗口逐项显示并可批准或拒绝；permissions 需要在支持 Codex 权限请求的客户端中选择授权范围，窗口不提供该操作。权限类没有可用授权界面时，等待超时后会失败，不会自动授权。通话中仍可按下面的「用嘴批准」回答 command / fileChange。app-server 事件源默认 `approval_policy=on-request`，exec 路径仍是 `-a never`。
 - 去重：等待事件用 `<id>:waiting:<批准请求 id>`，终态用 `<id>`；只有正常朗读结束才写入已播。挂断后保持静音，重新通话补播一次；再次挂断重连不重复。
 - 播报记录写在运行目录的 `announce.log`，用于本机验证，不上传。
 
@@ -103,7 +103,7 @@ RELAY_CODEX_EVENTS=app-server RELAY_APPROVAL_POLICY=on-request open 'Agent 语�
 - 事件源是否真是 app-server：启动命令里要有 `RELAY_CODEX_EVENTS=app-server`，并用 `ps` 确认 `codex app-server` 进程。
 - approval_policy 是否为 on-request：启动命令不能带 `RELAY_APPROVAL_POLICY=never`；实际 codex 命令应包含 `-c approval_policy="on-request"`。
 - 任务是否真的触发了批准：只读沙箱下普通问答不会请求批准，需要写文件或运行需要授权的命令；`jobs/<id>.json` 应出现 `state:"waiting"` 和 `approvalID`。
-- 只回写 command / fileChange；permissions 请求仍需到窗口处理。
+- 只回写 command / fileChange。permissions 请求需要在支持 Codex 权限请求的客户端中选择要授予的权限范围；语音转接窗口不支持该结构化答复。没有可用授权界面时，等待会超时失败，不会自动授权。
 - 供应商代理是否又返回 502 或超时；可先去掉代理直连，再重试。
 
 ## 用嘴批准（通话中）
@@ -119,9 +119,9 @@ RELAY_CODEX_EVENTS=app-server RELAY_APPROVAL_POLICY=on-request open 'Agent 语�
 - 有歧义（例如「批准吗」「批准还是拒绝」）会再问一句，不猜。
 - 有等待时，「好的」「行」「不要」「不行」这类日常说法不会被当成新任务派出去，只播报「这次批准还没回答。请说批准，或者不批准。」；没有等待时它们仍按普通对话处理。
 - 没有等待中的批准时说「批准」，不会派新任务，只播报「现在没有等待中的批准。」
-- 后台值守（没开通话）念到等待批准时会说明「这时不能用嘴批准，请到窗口里处理」；此时不收音、不做批准拦截。
+- 后台值守（没开通话）念到 command / fileChange 等待批准时会说明不能用嘴批准，请到窗口逐项处理；permissions 请求需由支持该 Codex 权限请求的客户端选择授权范围。此时不收音、不做批准拦截。
 - 一次等待只回答一次；重复说不会重复写响应。超时规则不变：不批准、不执行，默认拒绝。
-- 当前只对 command / fileChange 两类有把握的请求回写；permissions 请求仍需到窗口处理。
+- 当前只对 command / fileChange 两类有把握的请求回写；permissions 需要在支持 Codex 权限请求的客户端中选择授权范围，语音转接窗口不会提供无效的批准按钮。未处理会等待超时后失败，不会自动授权。
 - app-server 分支默认 `approval_policy=on-request`，exec 分支仍是 `-a never`，两者都不会自动批准。要退回完全不发批准请求，用 `RELAY_APPROVAL_POLICY=never`。
 
 本机 Codex 0.177.4 的 app-server 实测会遇到本地供应商代理超时或 502；exec 路径重试后能完成。事件源默认仍是 exec，app-server 路径的批准判定已用合成回放验证；真实 Codex 联测在本机启动 turn 后供应商返回 502，未走到等待批准（详见下方迭代记录）。

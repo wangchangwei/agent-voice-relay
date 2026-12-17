@@ -129,7 +129,12 @@ enum VoiceApproval {
         case "permissions": what = "想申请额外权限"
         default: what = reason.isEmpty ? "需要你确认一件事" : String(reason.prefix(120))
         }
-        let next = inCall ? "你可以只说批准，或者不批准。" : "这时不能用嘴批准，请到窗口里处理。"
+        let next: String
+        if ApprovalWindowRules.canAnswer(job.approvalKind) {
+            next = inCall ? "你可以只说批准，或者不批准。" : "这时不能用嘴批准，请到窗口里处理。"
+        } else {
+            next = ApprovalWindowRules.guidance(for:job.approvalKind)
+        }
         return "\(name) 在等你批准，它\(what)。我没有替你批准，也没有执行任何命令。" + next
     }
 
@@ -138,7 +143,7 @@ enum VoiceApproval {
     }
     static let declined = "已拒绝，不会执行。"
     static let noPendingApproval = "现在没有等待中的批准。"
-    static let approvalWindowOnly = "这项批准需要在窗口里处理，不能用嘴回答。"
+    static let approvalWindowOnly = "这类请求不能用语音转接回答。权限请求要在支持 Codex 权限请求的客户端中选择授权范围；没有相应界面时，等待超时会失败，不会自动批准或授权。"
     static let approvalAlreadyAnswered = "这次批准已经回答过了，没有重复提交。"
     static let approvalMultiple = "现在有多个批准请求，请在窗口里分别处理。"
     static let approvalWriteFailed = "没有把批准交出去，请到窗口里处理。"

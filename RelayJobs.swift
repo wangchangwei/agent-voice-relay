@@ -14,6 +14,106 @@ struct JobRecord: Decodable {
     var approvalReason: String? = nil
 }
 
+struct WindowApprovalItem: Identifiable, Equatable {
+    let jobID: String
+    let approvalID: String
+    let agent: String
+    let requestedAction: String
+    let detail: String
+    let waitingSince: Date
+    let approvalKind: String?
+    let canAnswer: Bool
+    let handledDecision: String?
+
+    var id: String { ApprovalWindowRules.key(jobID:jobID, approvalID:approvalID) }
+    var canAct: Bool { canAnswer && handledDecision == nil }
+
+    var guidance: String {
+        ApprovalWindowRules.guidance(for:approvalKind)
+    }
+
+    var handledLabel: String? {
+        switch handledDecision {
+        case "accept": return "已批准，等待任务状态更新。"
+        case "decline": return "已拒绝，等待任务状态更新。"
+        default: return nil
+        }
+    }
+
+    func elapsedLabel(now: Date = Date()) -> String {
+        ApprovalWindowRules.elapsedLabel(since:waitingSince, now:now)
+    }
+}
+
+enum ApprovalWindowRules {
+    static func key(jobID: String, approvalID: String) -> String {
+        jobID + ":" + approvalID
+    }
+
+    static func canAnswer(_ kind: String?) -> Bool {
+        kind == "command" || kind == "fileChange"
+    }
+
+    static func guidance(for kind: String?) -> String {
+        if kind == "permissions" {
+            return "此请求需要在支持 Codex 权限请求的客户端中选择授权范围；本窗口暂不支持。若当前没有该授权界面，等待会在超时后失败，不会自动授权。"
+        }
+        return "当前没有此类请求的答复入口，请在支持该请求的 Codex 客户端中处理；未回答会在等待超时后失败，不会自动批准。"
+    }
+
+    @MainActor static func items(_ jobs: [JobRecord], waitingSince: [String:Date],
+                                 handled: [String:String]) -> [WindowApprovalItem] {
+        jobs.compactMap { job in
+            guard job.state == "waiting",
+                  let approvalID = job.approvalID, !approvalID.isEmpty else { return nil }
+            let command = (job.approvalCommand ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+            let reason = (job.approvalReason ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+            let action: String
+            let detail: String
+            switch job.approvalKind {
+            case "command":
+                action = command.isEmpty ? "运行命令" : "运行命令：\(command)"
+                detail = reason
+            case "fileChange":
+                action = "修改文件"
+                detail = reason.isEmpty ? command : reason
+            case "permissions":
+                action = "申请额外权限"
+                detail = reason
+            default:
+                action = "需要确认"
+                detail = reason.isEmpty ? command : reason
+            }
+            let key = self.key(jobID:job.id, approvalID:approvalID)
+            return WindowApprovalItem(jobID:job.id, approvalID:approvalID,
+                                      agent:RelayJobs.display(job.agent),
+                                      requestedAction:action, detail:detail,
+                                      waitingSince:waitingSince[key] ?? Date(timeIntervalSince1970:job.time),
+                                      approvalKind:job.approvalKind,
+                                      canAnswer:canAnswer(job.approvalKind),
+                                      handledDecision:handled[key])
+        }.sorted { $0.waitingSince < $1.waitingSince }
+    }
+
+    static func elapsedLabel(since: Date, now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(since)))
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        let remainder = seconds % 60
+        if hours > 0 { return "等待 \(hours) 小时 \(minutes) 分" }
+        if minutes > 0 { return "等待 \(minutes) 分 \(remainder) 秒" }
+        return "等待 \(remainder) 秒"
+    }
+}
+
+enum ApprovalWriteError: Error, Equatable {
+    case invalid
+    case stale
+    case alreadyAnswered
+    case decisionPending
+    case unsupported
+}
+
 enum DeliveryRules {
     static func isPending(_ state: String) -> Bool {
         state == "done" || state == "failed" || state == "waiting"
@@ -59,15 +159,23 @@ enum AnnouncementHistory {
 }
 
 @MainActor final class RelayJobs {
-    private let dir=Bundle.main.bundleURL.deletingLastPathComponent()
-    private let defaults=UserDefaults.standard
+    private let dir: URL
+    private let defaults: UserDefaults
     static let demoRequested = CommandLine.arguments.contains("--offline-demo")
     static let demoAllowed = Bundle.main.bundleIdentifier?.hasSuffix(".beta") == true
     let offlineDemo = RelayJobs.demoRequested && RelayJobs.demoAllowed
+    init(directory: URL? = nil, defaults: UserDefaults = .standard) {
+        self.dir = directory ?? Bundle.main.bundleURL.deletingLastPathComponent()
+        self.defaults = defaults
+    }
     private func key(_ name: String) -> String { offlineDemo ? "OfflineDemo." + name : name }
     private var ids: [String] { get { defaults.stringArray(forKey:key("KnownJobs")) ?? [] } set { defaults.set(newValue,forKey:key("KnownJobs")) } }
     private var workers=[String:Process]()
     private var ended=[String:Double]()
+    private var handledApprovals: [String:String] {
+        get { defaults.dictionary(forKey:key("HandledApprovals")) as? [String:String] ?? [:] }
+        set { defaults.set(newValue,forKey:key("HandledApprovals")) }
+    }
     private var folder: String { offlineDemo ? "jobs-demo" : "jobs" }
     var focus: String? { get { defaults.string(forKey:key("FocusAgent")) } set { defaults.set(newValue,forKey:key("FocusAgent")) } }
     private var felt=[String:(agent:String, time:Double)]()
@@ -125,6 +233,37 @@ enum AnnouncementHistory {
             }
             return nil
         }.sorted {$0.time < $1.time}
+    }
+    func pendingApprovals() -> [WindowApprovalItem] {
+        let jobs=records()
+        var waitingSince=[String:Date]()
+        var decisions=handledApprovals
+        let activeKeys=Set(jobs.compactMap { job -> String? in
+            guard job.state == "waiting", let approvalID=job.approvalID, !approvalID.isEmpty else {
+                return nil
+            }
+            return ApprovalWindowRules.key(jobID:job.id, approvalID:approvalID)
+        })
+        decisions=decisions.filter { activeKeys.contains($0.key) }
+        for job in jobs where job.state == "waiting" {
+            guard let approvalID=job.approvalID, !approvalID.isEmpty else { continue }
+            let key=ApprovalWindowRules.key(jobID:job.id, approvalID:approvalID)
+            let file=dir.appendingPathComponent("\(folder)/\(job.id).json")
+            // The broker atomically replaces this record when approval starts,
+            // so its modification date gives the wait age without a new field.
+            let attributes=try? FileManager.default.attributesOfItem(atPath:file.path)
+            waitingSince[key]=attributes?[.modificationDate] as? Date
+                ?? Date(timeIntervalSince1970:job.time)
+            let decisionFile=dir.appendingPathComponent("approvals/\(job.id)/decision.json")
+            guard let data=try? Data(contentsOf:decisionFile),
+                  let saved=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  String(describing:saved["approvalID"] ?? "") == approvalID,
+                  let decision=saved["decision"] as? String,
+                  decision == "accept" || decision == "decline" else { continue }
+            decisions[key]=decision
+        }
+        if decisions != handledApprovals { handledApprovals=decisions }
+        return ApprovalWindowRules.items(jobs, waitingSince:waitingSince, handled:decisions)
     }
     func latest(_ agent:String)->JobRecord? { records().last {$0.agent==agent} }
     func pendingReport(in jobs: [JobRecord])->JobRecord? {
@@ -189,8 +328,17 @@ enum AnnouncementHistory {
         guard jobID.range(of:"^[A-Fa-f0-9-]{36}$", options:.regularExpression) != nil,
               approvalID.range(of:"^[A-Za-z0-9-]{1,64}$", options:.regularExpression) != nil,
               decision == "accept" || decision == "decline" else {
-            throw NSError(domain:"Relay", code:2)
+            throw ApprovalWriteError.invalid
         }
+        guard let job=records().first(where:{$0.id == jobID}),
+              job.state == "waiting", job.approvalID == approvalID else {
+            throw ApprovalWriteError.stale
+        }
+        guard ApprovalWindowRules.canAnswer(job.approvalKind) else {
+            throw ApprovalWriteError.unsupported
+        }
+        let key=ApprovalWindowRules.key(jobID:jobID, approvalID:approvalID)
+        guard handledApprovals[key] == nil else { throw ApprovalWriteError.alreadyAnswered }
         let fm=FileManager.default
         let root=dir.appendingPathComponent("approvals", isDirectory:true)
         try fm.createDirectory(at:root, withIntermediateDirectories:true,
@@ -200,10 +348,22 @@ enum AnnouncementHistory {
         try fm.createDirectory(at:folder, withIntermediateDirectories:true,
                                attributes:[.posixPermissions:NSNumber(value:0o700)])
         try? fm.setAttributes([.posixPermissions:NSNumber(value:0o700)], ofItemAtPath:folder.path)
+        let path=folder.appendingPathComponent("decision.json")
+        if fm.fileExists(atPath:path.path) {
+            if let data=try? Data(contentsOf:path),
+               let saved=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+               String(describing:saved["approvalID"] ?? "") == approvalID,
+               let previous=saved["decision"] as? String,
+               previous == "accept" || previous == "decline" {
+                handledApprovals[key]=previous
+                throw ApprovalWriteError.alreadyAnswered
+            }
+            throw ApprovalWriteError.decisionPending
+        }
         let data=try JSONSerialization.data(withJSONObject:["approvalID":approvalID,
                                                             "decision":decision])
-        let path=folder.appendingPathComponent("decision.json")
         try data.write(to:path, options:.atomic)
         try? fm.setAttributes([.posixPermissions:NSNumber(value:0o600)], ofItemAtPath:path.path)
+        handledApprovals[key]=decision
     }
 }
